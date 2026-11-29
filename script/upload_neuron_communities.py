@@ -43,19 +43,22 @@ def verify_upload(api, repo_id: str, prefix: str, revision: str, files: dict[str
         )
         if isinstance(entry, RepoFile)
     }
-    for name, local in files.items():
+    for name, local in progress(files.items(), description="Verifying Hub artifacts", unit="file"):
         remote_path = f"{prefix}/{name}"
         remote = remote_files.get(remote_path)
         if remote is None:
             raise RuntimeError(f"Missing Hub artifact: {remote_path}")
-        if remote.size != local.stat().st_size:
+        size = local.stat().st_size
+        if remote.size != size:
             raise RuntimeError(f"Hub artifact size mismatch: {remote_path}")
         if remote.lfs is not None:
             matches = remote.lfs.sha256 == checksum(local)
         else:
-            data = local.read_bytes()
-            blob = f"blob {len(data)}\0".encode() + data
-            matches = remote.blob_id == hashlib.sha1(blob, usedforsecurity=False).hexdigest()
+            digest = hashlib.sha1(f"blob {size}\0".encode(), usedforsecurity=False)
+            with local.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                    digest.update(chunk)
+            matches = remote.blob_id == digest.hexdigest()
         if not matches:
             raise RuntimeError(f"Hub artifact checksum mismatch: {remote_path}")
 
@@ -69,10 +72,11 @@ def main() -> None:
     )
     parser.add_argument("--run-id", action="append", help="Repeat to select runs; defaults to all")
     parser.add_argument("--dry-run", action="store_true", help="List runs and sizes locally")
+    parser.add_argument("--list-files", action="store_true", help="Print every absolute file path")
     args = parser.parse_args()
 
     model_slug = args.model.replace("/", "--")
-    model_root = args.output_root / model_slug
+    model_root = args.output_root.expanduser().resolve() / model_slug
     if not model_root.is_dir():
         parser.error(f"EXP5 model output directory does not exist: {model_root}")
     runs = {
@@ -89,11 +93,15 @@ def main() -> None:
         parser.error(f"EXP5 run directories missing from {model_root}: {names}")
 
     selections = {run_id: run_files(runs[run_id], args.model) for run_id in run_ids}
-    print(f"Destination: hf://datasets/{args.repo_id}/{REMOTE_FOLDER}/")
     for run_id, files in selections.items():
         status = "complete" if "checkpoints/run.json" in files else "partial"
         size = human_size(sum(path.stat().st_size for path in files.values()))
-        print(f"{run_id}: {len(files)} files, {size} ({status})")
+        print(f"Local run: {runs[run_id]}", flush=True)
+        print(f"Destination: hf://datasets/{args.repo_id}/{REMOTE_FOLDER}/{run_id}/", flush=True)
+        print(f"Selected: {len(files)} files, {size} ({status})", flush=True)
+        if args.list_files:
+            for path in files.values():
+                print(path)
     if args.dry_run:
         return
 
