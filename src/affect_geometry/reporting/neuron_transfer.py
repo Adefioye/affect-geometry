@@ -456,6 +456,15 @@ def write_report(store, config):
         & metric_frame.arm.eq("community")
     ]
     result = primary_row.iloc[0]
+    cohort = store.manifest.get("test_cohort")
+    cohort_note = (
+        f"The test cohort reuses the exact {len(cohort['test_ids'])} sample IDs from "
+        f"`{cohort['source_run_id']}`. Unedited baselines and all 28 membership paths "
+        "were recomputed; no sample substitutions were permitted. "
+        "See test_cohort_reuse.json for source checksums.\n\n"
+        if cohort is not None
+        else ""
+    )
     text = (
         "# EXP5: oracle-guided transfer\n\n"
         f"Community selection: `{config.selection_method}`; "
@@ -468,6 +477,7 @@ def write_report(store, config):
         f"{response_mismatches} decoded responses and {token_mismatches} token sequences. "
         f"{correctness_mismatches} candidates were skipped due to strict correctness changes. "
         "Accuracy and repair estimates describe the sampled cohort with agreement.\n\n"
+        f"{cohort_note}"
         f"Primary strict accuracy changed by {100 * result.accuracy_delta:.3f} percentage points "
         f"with {int(result.repaired)} repairs and {int(result.damaged)} damaged predictions. "
         f"Donor coverage was {100 * result.donor_coverage:.1f}%.\n\n"

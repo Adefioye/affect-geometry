@@ -25,13 +25,21 @@ Model/tokenizer/dataset revisions and prompting come from EXP2. Match its dtype.
 | Hubs | Top-k presence on strictly more than 20% of discovery comments |
 | Candidate / transfer budgets | Up to 100 / 20 communities |
 | Necessity / sufficiency / layer-necessity KL thresholds | >= 0.7 / <= 0.2 / >= 0.7 nats |
-| Held-out evaluation | Up to 100 baseline-confirmed comments per saved correctness outcome |
+| Held-out evaluation | The exact v2 cohort: 100 correct and 100 incorrect comments |
 | Transfer strength / inference batch size | 0.25 / 32 |
 
 `score_batch_size=32` batches fidelity masks and label-path scoring. Attribution and generation
 process one comment at a time. Run smoke checks on the target GPU. Any changed configuration,
 source, or code requires a new run identity. Set `test_previously_inspected=true` when past test
 inspection informed the method; the provided config does so. `allow_partial_source` is for fixtures.
+
+`test_cohort_run=olmo-2/exp5-olmo2-v2` pins v3 to v2's exact 200 test IDs. On the GPU host,
+point this setting to the saved v2 run directory. Cohort import needs its `manifest.json`,
+`frozen.json`, `test.parquet`, and `checkpoints/freeze.json`; prior predictions are not imported.
+The loader checks frozen-file hashes, EXP2 provenance, labels, prompts, and 100/100 balance.
+V3 recomputes unedited baselines and all 28 membership paths. Correctness drift stops the run
+with an audit instead of replacing a comment. Reused test cohorts are marked exploratory.
+Setting `test_cohort_run=null` explicitly restores seeded screening for a new cohort.
 
 ## Fidelity selection
 
@@ -94,6 +102,7 @@ stages with the new run ID. Downloaded historical results under `olmo-2/` are pr
 
 `hub_frequencies.csv` and `hubs.json` record hub identities, counts, denominator, and threshold.
 `communities.json`, `shortlist.json`, `controls.json`, and `frozen.json` record selection and controls.
+`test_cohort_reuse.json` records the source run, exact sample IDs, and input checksums.
 Both `selection/fidelity/` and `test/fidelity/` contain:
 
 - `protocol.json`: pinned reference hashes, mask semantics, thresholds, and population sizes.
@@ -113,6 +122,10 @@ The transfer stage scores all 28 complete label-plus-stop paths under each arm. 
 remain in both metrics; abstentions reuse unedited outcomes. `metrics.csv`, `primary_contrasts.csv`,
 `predictions.parquet`, `path_scores.parquet`, and the root `report.md` retain the oracle qualifier,
 paired comparisons, donor coverage, edit norms, and CSV-driven accuracy figure.
+`metrics.csv` includes `membership_top1_accuracy`, `baseline_membership_top1_accuracy`,
+`membership_top1_accuracy_delta`, and paired `membership_top1_ci_low` / `membership_top1_ci_high`.
+The root report shows the primary community's baseline and edited membership accuracies and interval;
+the accuracy figure and per-label tables include membership results for the other arms as well.
 
 `compute_budget.json` includes a bound of three fidelity conditions per prompt/member-layer slice,
 plus transfer and score work. Eligibility, shared layer-only conditions, and donor caches reduce

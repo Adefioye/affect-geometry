@@ -11,6 +11,7 @@ import pandas as pd
 from affect_geometry.classification.protocol import EMOTIONS
 from affect_geometry.data.classification_source import read_classification
 from affect_geometry.data.neuron_transfer import DonorRetriever, build_cohorts
+from affect_geometry.data.neuron_transfer_cohort import read_frozen_test_cohort
 from affect_geometry.evaluation.emotion_labels import fixed_rival, margin, membership_top1
 from affect_geometry.evaluation.neuron_fidelity import FidelityEvaluator
 from affect_geometry.evaluation.neuron_transfer import NativeNeuronRunner
@@ -79,6 +80,11 @@ class NeuronTransferExperiment:
                 raise ValueError(f"EXP5 requires an immutable commit SHA for {key}")
         if self.source_manifest.get("dtype", config.dtype) != config.dtype:
             raise ValueError("Model dtype differs from the saved EXP2 run")
+        self.test_cohort_ids, self.test_cohort_provenance = None, None
+        if config.test_cohort_run is not None:
+            self.test_cohort_ids, self.test_cohort_provenance = read_frozen_test_cohort(
+                config.test_cohort_run, self.source, self.source_manifest, config
+            )
         software = {}
         for name in (
             "torch",
@@ -100,10 +106,13 @@ class NeuronTransferExperiment:
             config=config.to_dict(),
             source_manifest=self.source_manifest,
             source_audit=audit,
+            test_cohort=self.test_cohort_provenance,
             code=code_fingerprint(),
             software=software,
             inference_scope="exploratory"
-            if config.allow_partial_source or config.test_previously_inspected
+            if config.allow_partial_source
+            or config.test_previously_inspected
+            or config.test_cohort_run is not None
             else "prespecified_oracle_diagnostic",
         )
         self.store = NeuronStore(config.root, metadata)
@@ -153,6 +162,8 @@ class NeuronTransferExperiment:
 
     def prepare(self):
         discovery, selection, test, audit, alternative = build_cohorts(self.source, self.config)
+        if self.test_cohort_ids is not None:
+            test = test.set_index("sample_id").loc[self.test_cohort_ids].reset_index()
         first = discovery.sort_values("input_token_count").groupby("emotion", sort=True).head(1)
         rest = discovery[~discovery.sample_id.isin(first.sample_id)].sort_values(
             "input_token_count"
@@ -197,6 +208,8 @@ class NeuronTransferExperiment:
                 )
             )
         paths.append(self.store.csv("cohort_support.csv", pd.DataFrame(support)))
+        if self.test_cohort_provenance is not None:
+            paths.append(self.store.json("test_cohort_reuse.json", self.test_cohort_provenance))
         return paths
 
     def smoke(self):
@@ -648,6 +661,12 @@ class NeuronTransferExperiment:
                     accepted,
                     cap,
                 )
+                if accepted < cap and self.test_cohort_ids is not None:
+                    self.store.csv("heldout_screening.csv", pd.DataFrame(audit))
+                    raise ValueError(
+                        "Pinned test cohort baseline correctness drift; refusing to replace "
+                        "v2 sample IDs. See heldout_screening.csv."
+                    )
                 if accepted < cap and not self.config.allow_partial_source:
                     raise ValueError(
                         f"Held-out test needs {cap} matching baselines with correct={correct}; "
@@ -676,6 +695,7 @@ class NeuronTransferExperiment:
             hubs=self.store.read_json("hubs.json"),
             donor_ids=bank.sample_id.tolist(),
             test_ids=test.sample_id.tolist(),
+            test_cohort=self.test_cohort_provenance,
             alternative_labels=self.store.read_json("alternative_labels.json"),
             retriever=dict(settings=repr(retriever.vectorizer), vocabulary=vocabulary),
         )

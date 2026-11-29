@@ -17,6 +17,7 @@ class NeuronTransferConfig:
     discovery_per_emotion: int = 50
     selection_per_emotion: int = 10
     test_per_outcome: int = 100
+    test_cohort_run: str | None = None
     smoke_size: int = 32
     top_k: int = 5
     minimum_count: int = 5
@@ -90,6 +91,10 @@ class NeuronTransferConfig:
             raise ValueError("EXP5 caps are 50 discovery and 10 selection examples per label")
         if self.test_per_outcome > 100:
             raise ValueError("EXP5 caps the held-out sample at 100 per saved correctness outcome")
+        if self.test_cohort_run is not None and (
+            not isinstance(self.test_cohort_run, str) or not self.test_cohort_run.strip()
+        ):
+            raise ValueError("test_cohort_run must be a nonempty prior EXP5 run directory")
         if self.smoke_size > 32 or self.donor_attempts > 5:
             raise ValueError("EXP5 caps are 32 smoke comments and five donor attempts")
         if (

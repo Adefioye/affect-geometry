@@ -17,8 +17,8 @@ from affect_geometry.data.neuron_transfer import (
 from affect_geometry.evaluation.emotion_labels import membership_top1
 from affect_geometry.experiments.neuron_transfer import NeuronTransferExperiment
 from affect_geometry.experiments.neuron_transfer_config import NeuronTransferConfig
-from affect_geometry.persistence.correctness_geometry import checksum
-from affect_geometry.persistence.neuron_transfer import RecordLedger
+from affect_geometry.persistence.correctness_geometry import checksum, fingerprint
+from affect_geometry.persistence.neuron_transfer import NeuronStore, RecordLedger
 from affect_geometry.reporting.neuron_transfer import outcome_metrics, paired_bootstrap
 
 
@@ -242,6 +242,15 @@ def test_default_fidelity_pipeline_with_disjoint_selection_and_heldout_kl(source
     assert shortlist["selection_method"] == "goodfire_fidelity"
     assert len(shortlist["communities"]) == 2
     assert not (root / "community_effects.parquet").exists()
+    metrics = pd.read_csv(root / "metrics.csv")
+    assert {
+        "membership_top1_accuracy",
+        "baseline_membership_top1_accuracy",
+        "membership_top1_accuracy_delta",
+        "membership_top1_ci_low",
+        "membership_top1_ci_high",
+    }.issubset(metrics.columns)
+    assert "Secondary membership top-1 accuracy" in (root / "report.md").read_text()
     for prefix in ["selection/fidelity", "test/fidelity"]:
         spans = pd.read_parquet(root / prefix / "span_metrics.parquet")
         assert spans.passed.any()
@@ -427,6 +436,117 @@ def test_freeze_replaces_correctness_drift_before_evaluating_balanced_sample(sou
     predictions = pd.read_parquet(root / "predictions.parquet")
     assert set(predictions.sample_id) == set(test.sample_id)
     assert predictions.loc[predictions.arm.eq("baseline"), "correct"].sum() == 1
+
+
+@pytest.fixture
+def previous_test_cohort(source, tmp_path):
+    config, rows, manifest = source
+    prior_config = replace(config, run_id="v2-fixture", test_per_outcome=1)
+    # Select the last row of each saved outcome, irrespective of a new run's seed.
+    test = rows[rows.source_split.eq("test")].groupby("correct").tail(1).sort_values("sample_id")
+    root = tmp_path / "v2-fixture"
+    store = NeuronStore(root, dict(config=prior_config.to_dict(), source_manifest=manifest))
+    payload = dict(config=prior_config.to_dict(), test_ids=test.sample_id.tolist())
+    paths = [
+        store.parquet("test.parquet", test),
+        store.json("frozen.json", dict(payload=payload, fingerprint=fingerprint(payload))),
+    ]
+    store.complete("freeze", {}, paths)
+    return root, test
+
+
+def test_fidelity_reuses_exact_prior_test_ids_and_reports_membership(source, previous_test_cohort):
+    pytest.importorskip("leidenalg")
+    config, _, _ = source
+    prior_root, test = previous_test_cohort
+    config = replace(
+        config,
+        run_id="fidelity-reused",
+        selection_method="goodfire_fidelity",
+        attribution_target="next_token",
+        discovery_per_emotion=3,
+        selection_per_emotion=3,
+        hub_frequency_threshold=0.6,
+        test_per_outcome=1,
+        seed=91,
+        test_cohort_run=str(prior_root),
+    )
+    experiment = NeuronTransferExperiment(config, FidelityFakeRunner)
+    root = experiment.run()
+    assert pd.read_parquet(root / "test_candidates.parquet").sample_id.tolist() == (
+        test.sample_id.tolist()
+    )
+    assert pd.read_parquet(root / "test.parquet").sample_id.tolist() == test.sample_id.tolist()
+    frozen = experiment.store.read_json("frozen.json")["payload"]
+    assert frozen["test_ids"] == test.sample_id.tolist()
+    reuse = experiment.store.read_json("test_cohort_reuse.json")
+    assert reuse["source_run_id"] == "v2-fixture"
+    assert reuse["files_sha256"]["test.parquet"] == checksum(prior_root / "test.parquet")
+    assert "exact 2 sample IDs" in (root / "report.md").read_text()
+    predictions = pd.read_parquet(root / "predictions.parquet")
+    assert set(predictions.sample_id) == set(test.sample_id)
+    assert predictions.membership_top1_correct.notna().all()
+    metrics = pd.read_csv(root / "metrics.csv")
+    assert metrics.membership_top1_accuracy.notna().all()
+    assert experiment.store.manifest["inference_scope"] == "exploratory"
+
+
+def test_pinned_test_baseline_drift_stops_instead_of_replacing(source, previous_test_cohort):
+    config, _, _ = source
+    prior_root, test = previous_test_cohort
+    config = replace(
+        config, run_id="reused-drift", test_per_outcome=1, test_cohort_run=str(prior_root)
+    )
+    changed_id = test.loc[test.correct, "sample_id"].item()
+
+    class DriftingRunner(FakeRunner):
+        def generate(self, info, gold, patch=None):
+            result = super().generate(info, gold, patch)
+            if info["sample_id"] == changed_id:
+                result.update(
+                    score("neutral", gold),
+                    raw_response="neutral",
+                    generated_token_ids=[10 + EMOTIONS.index("neutral"), 2],
+                )
+            return result
+
+    experiment = NeuronTransferExperiment(config, DriftingRunner)
+    experiment.run("prepare")
+    candidates = experiment.frame("test_candidates.parquet")
+    with pytest.raises(ValueError, match="refusing to replace"):
+        experiment._screen_heldout(candidates)
+    audit = pd.read_csv(experiment.store.root / "heldout_screening.csv")
+    assert not audit.loc[audit.sample_id.eq(changed_id), "selected"].item()
+    assert set(audit.sample_id).issubset(set(test.sample_id))
+
+
+@pytest.mark.parametrize("change", ["bytes", "source", "balance", "model"])
+def test_prior_test_cohort_import_rejects_incompatible_inputs(source, previous_test_cohort, change):
+    import json
+
+    from affect_geometry.data.neuron_transfer_cohort import read_frozen_test_cohort
+
+    config, rows, manifest = source
+    root, _ = previous_test_cohort
+    config = replace(config, test_per_outcome=1, test_cohort_run=str(root))
+    if change == "bytes":
+        with (root / "test.parquet").open("ab") as stream:
+            stream.write(b"changed")
+        reason = "checksum"
+    elif change == "source":
+        rows = rows.copy()
+        rows.loc[rows.sample_id.eq("test-03"), "text"] = "changed text"
+        reason = "source mismatch"
+    elif change == "balance":
+        config = replace(config, test_per_outcome=2)
+        reason = "exactly 2"
+    else:
+        saved = json.loads((root / "manifest.json").read_text())
+        saved["source_manifest"]["model_revision"] = "c" * 40
+        (root / "manifest.json").write_text(json.dumps(saved))
+        reason = "source/model/protocol"
+    with pytest.raises(ValueError, match=reason):
+        read_frozen_test_cohort(root, rows, manifest, config)
 
 
 def test_donors_exclude_normalized_duplicates_and_derive_confusions_from_train_errors(source):

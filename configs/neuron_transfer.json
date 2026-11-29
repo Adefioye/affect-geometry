@@ -15,6 +15,7 @@
   "discovery_per_emotion": 50,
   "selection_per_emotion": 10,
   "test_per_outcome": 100,
+  "test_cohort_run": "olmo-2/exp5-olmo2-v2",
   "candidate_budget": 100,
   "community_budget": 20,
   "null_replicates": 20,
