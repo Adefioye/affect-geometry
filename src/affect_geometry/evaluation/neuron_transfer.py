@@ -8,6 +8,7 @@ import torch
 from affect_geometry.classification.inference import Generator
 from affect_geometry.classification.protocol import digest, prompt, score
 from affect_geometry.evaluation.emotion_labels import EmotionLabelScorer
+from affect_geometry.interventions.neuron_ablation import NeuronAblation
 from affect_geometry.interventions.neuron_patching import NeuronPatch
 from affect_geometry.models.mlp_neurons import NativeMLPNeurons
 from affect_geometry.neurons.attribution import attribute
@@ -87,6 +88,13 @@ class NativeNeuronRunner:
             output = self.model(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False)
         return output.logits[0, -1].detach().float().cpu().numpy()
 
+    def fidelity_logits(self, info, specifications):
+        ids = torch.tensor([info["ids"]], device=self.scorer.device).repeat(len(specifications), 1)
+        positions = [len(info["ids"]) - 1] * len(specifications)
+        with torch.no_grad(), NeuronAblation(self.adapter, specifications, positions):
+            output = self.model(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False)
+        return output.logits[:, -1].detach().float().cpu().numpy()
+
     def generate(self, info, gold, patch=None):
         ids = torch.tensor([info["ids"]], device=self.scorer.device)
         context = patch([info["prompt_position"]]) if patch else nullcontext()
@@ -117,7 +125,15 @@ class NativeNeuronRunner:
         )
 
     def attribution(self, info, gold, totals=None):
-        return attribute(self.adapter, self.scorer, info["ids"], gold, self.config.top_k, totals)
+        return attribute(
+            self.adapter,
+            self.scorer,
+            info["ids"],
+            gold,
+            self.config.top_k,
+            totals,
+            target=getattr(self.config, "attribution_target", "next_token"),
+        )
 
     def coordinates(self, info, members):
         members = self.adapter.validate_members(members)
@@ -161,8 +177,12 @@ class NativeNeuronRunner:
             scores = []
             for sign in (-1, 1):
                 patch = self.patch([key], {}, offsets={key: sign * epsilon})
-                values, _ = self.scores(info, [gold], patch)
-                scores.append(values[gold]["total"])
+                if record.get("attribution_target") == "next_token":
+                    logits = torch.from_numpy(self.prompt_logits(info, patch)).float()
+                    scores.append(float(logits.log_softmax(-1)[record["target_token_id"]]))
+                else:
+                    values, _ = self.scores(info, [gold], patch)
+                    scores.append(values[gold]["total"])
             measured = (scores[1] - scores[0]) / (endpoints[1] - endpoints[0])
             if not isfinite(measured):
                 raise ValueError("Nonfinite attribution finite difference")

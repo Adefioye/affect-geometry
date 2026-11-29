@@ -1,139 +1,131 @@
-# Run EXP5: oracle-guided neuron-community transfer
+# Run EXP5: neuron-community fidelity and oracle-guided transfer
 
-The [scientific specification](../docs/exp5.md) is implemented by
-`python -m affect_geometry.neurons`. Model weights remain frozen. The default study uses
-OLMo-2-1124-7B-Instruct, up to 50 strict-correct training comments per emotion, up to 20
-communities, strength 0.25, and 100 held-out GoEmotions comments from each saved EXP2 outcome
-(strict correct and strict incorrect).
+Start with **OLMo-2-1124-7B-Instruct on the A40**, on git branch **`circuits`**.
+The default run is `exp5-olmo2-v3-fidelity`. It uses Goodfire fidelity selection with learned
+hub neurons, then evaluates frozen communities in the existing donor-transfer experiment.
+See [docs/exp5.md](../docs/exp5.md) for the scientific specification.
 
-**Run order:** start with `allenai/OLMo-2-1124-7B-Instruct` on the A40.
-**Git branch:** use `circuits` for EXP5 implementation and execution.
-
-## Environment and inputs
-
-From the repository root, switch to `circuits`, then install in an isolated environment
-with a suitable PyTorch build for the target GPU:
+## Setup
 
 ```bash
 git switch circuits
 pip install -e '.[neurons,dev]'
 ```
 
-The `neurons` extra adds Accelerate, SentencePiece, python-igraph 0.11.8, and leidenalg 0.10.2.
-It does not change the project's Python >=3.10 requirement or install Goodfire's entire package.
-The pinned Goodfire census reference and MIT notice are retained under `third_party/`;
-the adapted Curveball implementation is tested against that reference.
+Edit [configs/neuron_transfer.json](../configs/neuron_transfer.json). `classification_dir`
+must contain the completed EXP2 `manifest.json` and `dataset/{train,validation,test}.parquet`.
+Validation is checked for source integrity; it is not used to discover or select communities.
+Model/tokenizer/dataset revisions and prompting come from EXP2. Match its dtype.
 
-Edit [configs/neuron_transfer.json](../configs/neuron_transfer.json):
+| Setting | Default |
+| --- | --- |
+| Selection / attribution | `goodfire_fidelity` / `next_token` |
+| Discovery and donor bank | Up to 50 unique strict-correct train comments per emotion |
+| Selection panel | Up to 10 additional strict-correct train comments per emotion, disjoint from discovery |
+| Hubs | Top-k presence on strictly more than 20% of discovery comments |
+| Candidate / transfer budgets | Up to 100 / 20 communities |
+| Necessity / sufficiency / layer-necessity KL thresholds | >= 0.7 / <= 0.2 / >= 0.7 nats |
+| Held-out evaluation | Up to 100 baseline-confirmed comments per saved correctness outcome |
+| Transfer strength / inference batch size | 0.25 / 32 |
 
-- Set `classification_dir` to a completed local EXP2 snapshot containing `manifest.json` and
-  `dataset/train.parquet`, `dataset/validation.parquet`, and `dataset/test.parquet`. The validation
-  file is read for source integrity only; it is not used for discovery, selection, or tuning.
-- Use an explicit new `run_id`. Model and dataset revisions are inherited from the saved manifest
-  and must be immutable 40-character commit hashes. Match the EXP2 dtype.
-- Set `device` for the execution host. The default `score_batch_size=32` targets the planned A40
-  run and batches all 28 canonical continuations together for the baseline and each transfer
-  arm. The training and held-out ablation diagnostics score the gold and fixed rival paths.
-  Attribution and recipient generation each process one comment per pass. Run the smoke stage
-  on the target GPU before scaling. A changed setting requires a new run identity.
-- `test_per_outcome=100` orders each saved outcome with a fixed seed and checks candidates until
-  100 per outcome agree with the unedited EXP5 baseline. The incorrect stratum includes wrong
-  labels and invalid outputs.
-- Set `test_previously_inspected=true` if the test examples/outcomes informed method choices.
-  `allow_partial_source=true` is for development fixtures only and marks results exploratory.
+`score_batch_size=32` batches fidelity masks and label-path scoring. Attribution and generation
+process one comment at a time. Run smoke checks on the target GPU. Any changed configuration,
+source, or code requires a new run identity. Set `test_previously_inspected=true` when past test
+inspection informed the method; the provided config does so. `allow_partial_source` is for fixtures.
 
-The initial OLMo adapter and the Llama adapter are exercised with tiny randomly initialized
-models. Full checkpoint execution still requires the pinned EXP2 source, model access, sufficient
-memory, and the target-device smoke checks. No GPU-hour estimate is inferred from community count.
+## Fidelity selection
 
-## Stages
+Discovery differentiates the clean model's preferred next-token log probability, over the full
+vocabulary. It saves absolute activation-times-gradient top-five neurons per layer. A hub is a
+neuron selected on strictly more than 20% of distinct discovery prompts. Hubs participate in the
+graph, then are removed from each Leiden group **before** applying the 2–128 nonhub-member cap.
+They are estimated for this checkpoint; no Llama-specific hub IDs are reused.
 
-Run stages in this order with the same config. `prepare`, `graph`, and `report` do not
-load model weights. The other stages require the model execution environment.
+For every eligible selection prompt and candidate, test every contiguous slice of its ordered
+member layers. If member layers are `[2,5,9]`, slices include `[2]`, `[2,5]`, `[2,5,9]`, `[5]`,
+`[5,9]`, and `[9]`. Layers in gaps stay active. All masks apply only at the final prompt position.
+
+| Test | Intervention within the slice | Pass criterion |
+| --- | --- | --- |
+| Necessity | Zero community members; keep hubs and other neurons | KL >= 0.7 |
+| Sufficiency | Keep community members plus hubs; zero other MLP channels | KL <= 0.2 |
+| Layer necessity | Keep hubs only; zero other MLP channels | KL >= 0.7 |
+
+KL means `D_KL(clean || intervened)` over the **full native next-token vocabulary**, in nats.
+A prompt–community pair passes only when all three tests pass on the **same slice** and the
+whole community also meets the necessity threshold, preserving the upstream necessary-pair
+prerequisite. Failed whole-community pairs are still measured and retained for diagnostics. Eligibility
+requires at least one nonhub member in that prompt's top-k attribution. Attention, residuals,
+other prompt positions, and nonintervened layers stay active. Zero ablation is used, not means.
+
+A candidate needs at least one certified training prompt (`fidelity_min_prompts`). Greedy selection
+covers the most previously uncovered certified prompts, then total coverage, then stable ID;
+it stops when no candidate adds coverage or the 20-community budget is reached. The first is the
+prespecified primary community. Test results never revise selection. No qualifying groups is a
+valid completed finding. The old margin selector requires explicit `selection_method=margin_legacy`;
+use `attribution_target=gold_label_path` as well to reproduce that historical target.
+
+This adapts the pinned Goodfire method to the bounded emotion study. It does not reproduce the
+original discovery-corpus scale or cached-tail acceleration. All member-layer slices are tested,
+without the reference's 24-layer runtime cutoff. Fidelity of a community does not establish that
+another comment's activations will repair an emotion prediction.
+
+## Run and resume
 
 ```bash
-python -m affect_geometry.neurons --config configs/neuron_transfer.json --stage prepare
-python -m affect_geometry.neurons --config configs/neuron_transfer.json --stage smoke
-python -m affect_geometry.neurons --config configs/neuron_transfer.json --stage attribute
-python -m affect_geometry.neurons --config configs/neuron_transfer.json --stage graph
-python -m affect_geometry.neurons --config configs/neuron_transfer.json --stage select
-python -m affect_geometry.neurons --config configs/neuron_transfer.json --stage freeze
-python -m affect_geometry.neurons --config configs/neuron_transfer.json --stage test
-python -m affect_geometry.neurons --config configs/neuron_transfer.json --stage report
+python -m affect_geometry.neurons --config configs/neuron_transfer.json --stage all
 ```
 
-`--stage all` executes this sequence. Separate stages let you inspect training support,
-`smoke_profile.json`, and `compute_budget.json` before starting the fixed held-out evaluation.
-The budget records actual shortlist/sample sizes, condition-count bounds, and a rough linear
-projection from measured smoke timings that excludes donor work. It is not a GPU-hour guarantee.
-Changes after inspecting test interventions
-require a new run and fresh confirmation data for a confirmatory claim.
+Stages can also be run individually with `--stage prepare`, `smoke`, `attribute`, `graph`,
+`select`, `freeze`, `test`, and `report`, in that order. `prepare`, `graph`, and `report` do not
+load model weights. `select` writes the training fidelity report. `test` evaluates donor transfer,
+then repeats fidelity tests on the frozen test cohort without reselection. Existing gold/rival
+margin ablations remain additional diagnostics.
 
-| Stage | Output/behavior |
-| --- | --- |
-| prepare | Audits EXP2 and saves deterministic discovery, selection, smoke, and held-out candidate IDs. Excludes donor duplicates and derives wrong-label alternatives from all valid-wrong training predictions. |
-| smoke | Replays EXP2; checks complete paths, prompt logits, no-op/self-donor identity and signed finite differences; records component timings, memory and numerical tolerance |
-| attribute | Computes sparse signed top-k records; transactionally accumulates full-neuron corpus means for the unclustered control |
-| graph | Counts sparse layer tiles; applies the pinned combined-row Curveball null and stabilized excess score; saves all Leiden candidates |
-| select | Uses training-only gold/rival margin ablations and random groups; selects up to 20 nonredundant communities and the primary ID |
-| freeze | Screens candidates in seeded order, records EXP2 agreement, and freezes test IDs and unedited baselines alongside communities, controls, donor rules, a configuration fingerprint, and compute bounds. |
-| test | Evaluates strict generation and 28-way membership top-1 in each transfer arm, using frozen unedited baselines and matched donor renderings. Scores held-out correct-case ablations. |
-| report | Writes both accuracy metrics for the held-out sample and common-coverage subset, per-label recall, paired intervals, donor reuse, and a CSV-driven figure |
+Outputs are under `outputs/neuron-transfer/<model-slug>/<run_id>/`; logs are under
+`logs/<model-slug>__<run_id>/run.log`. SQLite conditions are transactional and resumable; completed
+stage artifacts are checksummed. Reuse cannot mix changed code, configuration, sources, or inputs.
 
-No supported communities is a completed discovery finding. `all` then writes a finding report and
-skips test interventions. It does not fabricate a community or lower thresholds.
+**Do not resume v1/v2 into this protocol.** Their gold-label attribution, overlapping training
+selection panel, and margin selection do not supply these fidelity measurements. Recompute the
+stages with the new run ID. Downloaded historical results under `olmo-2/` are preserved.
 
-## Resume and artifacts
+## Reports and measurements
 
-Artifacts are under `outputs/neuron-transfer/<model-slug>/<run_id>/`; logs are under
-`logs/<model-slug>__<run_id>/run.log`, using the shared project logger/progress utilities.
+`hub_frequencies.csv` and `hubs.json` record hub identities, counts, denominator, and threshold.
+`communities.json`, `shortlist.json`, `controls.json`, and `frozen.json` record selection and controls.
+Both `selection/fidelity/` and `test/fidelity/` contain:
 
-Model stages use per-stage transactional SQLite records. Interrupting a stage leaves completed
-conditions available for reuse. Donor caches are keyed by donor, exact matched rendering, and the
-required coordinate union. Completed stage artifacts are checksummed. Changing source bytes, code,
-software, configuration, or predecessor artifacts invalidates reuse; use a new run ID for a revision.
+- `protocol.json`: pinned reference hashes, mask semantics, thresholds, and population sizes.
+- `span_metrics.parquet`: all three KLs on each eligible prompt/slice, whole-community necessity
+  KL and prerequisite status; both differences
+  `KL(remove C) - KL(keep C+H)` and `KL(keep H) - KL(keep C+H)`; clean-top-token probability
+  change, top-1 agreement, and simultaneous pass status.
+- `prompt_metrics.parquet`: eligibility, certified-slice count, widest certified slice, and pair pass.
+- `summary.csv`: per-community and per-emotion coverage, full-span KL/difference means and quartiles.
+  Ineligible comments remain in panel coverage denominators. Full-span summaries use exactly one
+  observation per eligible prompt; any-slice pass coverage is reported separately.
+- `report.md`, `figures/kl.png`, and standalone `plot_data/kl.csv` consumed by the figure.
 
-Important files include `cohorts.csv`, `cohort_support.csv`, `smoke_profile.json`, `label_paths.json`,
-`attribution.parquet`, `importance_means.parquet`, `graph_edges.parquet`, `graph_null_manifest.json`,
-`communities.json`, `community_effects.parquet`, `community_support.csv`, `shortlist.json`,
-`controls.json`, `frozen.json`, `compute_budget.json`, `donor_pairs.parquet`, `predictions.parquet`, `path_scores.parquet`,
-`edit_norms.parquet`, `test_ablation_effects.parquet`, `metrics.csv`, `primary_contrasts.csv`,
-`per_label_metrics.csv`, `donor_usage.csv`, `score_diagnostics.csv`, `heldout_ablation_summary.csv`,
-`edit_norm_summary.csv`, and `report.md`.
+The KL differences are descriptive; they do not replace the three individual threshold gates.
+Fidelity KL is separate from generated strict accuracy and 28-way membership top-1 accuracy.
+The transfer stage scores all 28 complete label-plus-stop paths under each arm. Invalid outputs
+remain in both metrics; abstentions reuse unedited outcomes. `metrics.csv`, `primary_contrasts.csv`,
+`predictions.parquet`, `path_scores.parquet`, and the root `report.md` retain the oracle qualifier,
+paired comparisons, donor coverage, edit norms, and CSV-driven accuracy figure.
 
-Strict accuracy is the primary endpoint. It scores the decoded greedy response with the EXP2
-strict parser. Membership top-1 accuracy is secondary. It selects the canonical label with the
-highest total log probability for the label tokens followed by the native stop token. Ties use
-canonical label order. Each edited transfer arm scores all 28 paths under the same edit used for
-generation. Invalid generated responses contribute to both metrics, and donor abstentions reuse
-the unedited scores and generation. Held-out ablations measure changes in the gold–rival margin,
-the gold label-token score, and the gold stop-token score.
-
-`predictions.parquet` records both predictions and correctness flags. `path_scores.parquet`
-contains the 28 continuations for each transfer condition. `metrics.csv` includes paired baseline
-and arm accuracies, their changes, and descriptive 95% duplicate-group bootstrap intervals on
-the held-out sample. `primary_contrasts.csv` contains the adjusted strict-accuracy contrasts.
-`plot_data/accuracy_deltas.csv` contains the data for both panels of the accuracy figure.
-Runs saved before membership scoring require a new run ID to evaluate the missing edited paths.
-
-Saved EXP2 correctness defines the sampling strata. If correctness changes under the unedited
-EXP5 runner, the next candidate in that stratum is checked. Response or token changes that
-preserve correctness are recorded and the candidate can still be included. Paired metrics and
-held-out correct-case ablations use the unedited EXP5 baseline, which uses the same
-single-comment generation as edits. `heldout_screening.csv` records every screened candidate
-and `test.parquet` contains the final cohort.
-The report keeps the oracle qualifier and identifies exploratory comparisons.
-
-Finite differences use a fixed activation-scale grid and the realized native-dtype edit size.
-The most stable adjacent pair is selected without looking at the analytical gradient, then checked
-for sign and numerical agreement. Every trial is saved; an unresolved check stops the smoke stage.
+`compute_budget.json` includes a bound of three fidelity conditions per prompt/member-layer slice,
+plus transfer and score work. Eligibility, shared layer-only conditions, and donor caches reduce
+actual work. Smoke timing excludes full fidelity execution and is not a GPU-hour estimate.
 
 ## Verification
 
 ```bash
-pytest -q tests/test_neuron_transfer_native.py tests/test_neuron_transfer_graph.py tests/test_neuron_transfer_pipeline.py
+pytest -q tests/test_neuron_fidelity.py tests/test_neuron_transfer_native.py tests/test_neuron_transfer_graph.py tests/test_neuron_transfer_pipeline.py
 ```
 
-These tests use actual tiny Llama/OLMo2 models for native scoring, gradients and patch behavior,
-the pinned census source for Curveball parity, real Leiden clustering, and a deterministic synthetic
-policy fixture for stage orchestration and report generation. They do not measure GoEmotions repair.
+Tests cover tiny native Llama/OLMo2 models, gradients, hub-preserving batched masks, prompt/decode
+boundaries, full-vocabulary KL direction, same-slice gating, source-blob identity, graph/null parity,
+post-Leiden hub removal, independent training selection, no-community findings, and resume behavior.
+These tests do not measure GoEmotions repair. Unmodified reference files and MIT notice are under
+`third_party/goodfire-neuron-communities/`.

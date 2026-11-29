@@ -110,7 +110,8 @@ The standalone configuration is `configs/valence_transfer.json`.
 ## EXP5: neuron-community transfer
 
 The EXP5 pipeline discovers native MLP communities from strict-correct EXP2 training comments,
-selects at most 20 with training ablations, and evaluates fixed oracle-guided donor transfer on
+selects at most 20 with Goodfire hub-aware next-token KL fidelity tests, and evaluates
+fixed oracle-guided donor transfer on
 test comments with random-location, unclustered-attribution, and wrong-label controls.
 See [the execution guide](experiments/exp5-neuron-transfer.md),
 [scientific specification](docs/exp5.md), and [configuration](configs/neuron_transfer.json).

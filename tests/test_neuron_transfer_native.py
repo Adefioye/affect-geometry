@@ -9,6 +9,7 @@ from transformers import LlamaConfig, LlamaForCausalLM, Olmo2Config, Olmo2ForCau
 from affect_geometry.classification.protocol import EMOTIONS, parse_strict
 from affect_geometry.evaluation.emotion_labels import EmotionLabelScorer
 from affect_geometry.evaluation.neuron_transfer import NativeNeuronRunner
+from affect_geometry.interventions.neuron_ablation import NeuronAblation
 from affect_geometry.interventions.neuron_patching import NeuronPatch
 from affect_geometry.models.mlp_neurons import NativeMLPNeurons
 from affect_geometry.neurons.attribution import attribute
@@ -110,6 +111,116 @@ def test_true_gradient_and_signed_finite_difference(native):
     assert chosen["signed_contribution"] == pytest.approx(
         chosen["activation"] * chosen["gradient"], rel=1e-5
     )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_next_token_attribution_and_finite_difference(native, dtype):
+    model, tokenizer, _, _ = native
+    model.to(dtype)
+    runner = NativeNeuronRunner(
+        SimpleNamespace(
+            stop_token_id=None,
+            label_prefix=" ",
+            score_batch_size=4,
+            top_k=3,
+            attribution_target="next_token",
+        ),
+        dict(chat=False, max_new_tokens=10),
+        model=model,
+        tokenizer=tokenizer,
+    )
+    info = dict(ids=[1, 80, 81, 82], prompt_position=3)
+    rows = runner.attribution(info, "disapproval")
+    target = int(runner.prompt_logits(info).argmax())
+    assert {r["target_token_id"] for r in rows} == {target}
+    assert {r["attribution_target"] for r in rows} == {"next_token"}
+    # The preferred token, not the supplied emotion, defines this attribution.
+    other = runner.attribution(info, "anger")
+    assert rows == other
+    chosen = max(rows, key=lambda row: row["importance"])
+    result = runner.finite_difference(info, "disapproval", chosen)
+    assert abs(result["gradient"] - result["finite_difference"]) <= result["tolerance"]
+
+
+def test_native_fidelity_masks_keep_hubs_and_isolate_rows_and_positions(native):
+    model, _, _, adapter = native
+    ids = torch.tensor([[1, 80, 81], [1, 80, 81], [1, 80, 81]])
+    members, hubs = [[0, 1]], [[0, 2]]
+    specs = [
+        dict(mode=mode, layers=[0], members=members, hubs=hubs)
+        for mode in ["necessity", "sufficiency", "layer_necessity"]
+    ]
+    observed = {}
+    # Record input to the native down projection after the intervention pre-hook.
+    positions = [2, 1, 0]
+    with NeuronAblation(adapter, specs, positions) as intervention:
+        handle = adapter.modules[0].register_forward_pre_hook(
+            lambda module, args: observed.update(masked=args[0].detach().clone())
+        )
+        with torch.no_grad():
+            model(ids, use_cache=False)
+            model(ids[:, :1], use_cache=False)  # A subsequent decode is never masked.
+        handle.remove()
+        assert len(intervention.audit) == 1
+    with torch.no_grad():
+        handle = adapter.modules[0].register_forward_pre_hook(
+            lambda module, args: observed.update(clean=args[0].detach().clone())
+        )
+        model(ids, use_cache=False)
+        handle.remove()
+    # Capture the edited prefill again; the prior recorder saw the clean second forward.
+    with NeuronAblation(adapter, specs, positions):
+        handle = adapter.modules[0].register_forward_pre_hook(
+            lambda module, args: observed.update(masked=args[0].detach().clone())
+        )
+        with torch.no_grad():
+            model(ids, use_cache=False)
+        handle.remove()
+    clean, masked = observed["clean"], observed["masked"]
+    expected = clean.clone()
+    expected[0, 2, 1] = 0
+    expected[1, 1] = 0
+    expected[1, 1, [1, 2]] = clean[1, 1, [1, 2]]
+    expected[2, 0] = 0
+    expected[2, 0, 2] = clean[2, 0, 2]
+    assert torch.equal(masked, expected)
+    assert torch.equal(masked[:, 2, 2], clean[:, 2, 2])
+    with pytest.raises(RuntimeError, match="sentinel"):
+        with NeuronAblation(adapter, specs, [2, 2, 2]) as failed:
+            raise RuntimeError("sentinel")
+    assert not failed.handles
+    runner = NativeNeuronRunner(
+        SimpleNamespace(stop_token_id=None, label_prefix=" ", score_batch_size=4),
+        dict(chat=False, max_new_tokens=10),
+        model=model,
+        tokenizer=TinyTokenizer(),
+    )
+    info = dict(ids=ids[0].tolist(), prompt_position=2)
+    batch = runner.fidelity_logits(info, specs)
+    for i, spec in enumerate(specs):
+        assert torch.from_numpy(batch[i]).allclose(
+            torch.from_numpy(runner.fidelity_logits(info, [spec])[0]), atol=2e-6
+        )
+
+
+def test_fidelity_keeps_intervening_nonmember_layers_active(native):
+    from copy import deepcopy
+
+    original, _, _, _ = native
+    config = deepcopy(original.config)
+    config.num_hidden_layers = 3
+    model = original.__class__(config).eval()
+    adapter = NativeMLPNeurons(model)
+    spec = dict(mode="sufficiency", layers=[0, 2], members=[[0, 1], [2, 1]], hubs=[])
+    observed = []
+    handle = adapter.modules[1].register_forward_pre_hook(
+        lambda module, args: observed.append(args[0].detach().clone())
+    )
+    with torch.no_grad(), NeuronAblation(adapter, [spec], [2]) as intervention:
+        model(torch.tensor([[1, 80, 81]]), use_cache=False)
+    handle.remove()
+    assert [v["layer"] for v in intervention.audit] == [0, 2]
+    assert torch.count_nonzero(observed[0][0, 2]) > 1
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

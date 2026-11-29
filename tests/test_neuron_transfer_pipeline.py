@@ -187,6 +187,8 @@ def source(tmp_path):
         output_root=str(tmp_path / "outputs"),
         dtype="float32",
         allow_partial_source=True,
+        selection_method="margin_legacy",
+        attribution_target="gold_label_path",
         discovery_per_emotion=6,
         selection_per_emotion=6,
         smoke_size=2,
@@ -201,6 +203,95 @@ def source(tmp_path):
         bootstrap_replicates=30,
     )
     return config, pd.concat(frames, ignore_index=True), manifest
+
+
+class FidelityFakeRunner(FakeRunner):
+    def fidelity_logits(self, info, specifications):
+        clean = self.prompt_logits(info)
+        active = {0, 1} if info["emotion"] == "anger" else {2, 3}
+        result = []
+        for spec in specifications:
+            selected = {v[1] for v in spec["members"]}
+            unchanged = (spec["mode"] == "sufficiency" and active <= selected) or (
+                spec["mode"] == "necessity" and not active & selected
+            )
+            edited = clean.copy()
+            if not unchanged:
+                edited[EMOTIONS.index("neutral")] = 15
+            result.append(edited)
+        return np.array(result)
+
+
+def test_default_fidelity_pipeline_with_disjoint_selection_and_heldout_kl(source):
+    pytest.importorskip("leidenalg")
+    config, frame, _ = source
+    config = replace(
+        config,
+        run_id="fidelity",
+        selection_method="goodfire_fidelity",
+        attribution_target="next_token",
+        discovery_per_emotion=3,
+        selection_per_emotion=3,
+        hub_frequency_threshold=0.6,
+    )
+    discovery, selection, *_ = build_cohorts(frame, config)
+    assert set(discovery.sample_id).isdisjoint(selection.sample_id)
+    experiment = NeuronTransferExperiment(config, FidelityFakeRunner)
+    root = experiment.run()
+    shortlist = experiment.store.read_json("shortlist.json")
+    assert shortlist["selection_method"] == "goodfire_fidelity"
+    assert len(shortlist["communities"]) == 2
+    assert not (root / "community_effects.parquet").exists()
+    for prefix in ["selection/fidelity", "test/fidelity"]:
+        spans = pd.read_parquet(root / prefix / "span_metrics.parquet")
+        assert spans.passed.any()
+        assert np.allclose(
+            spans.delta_necessity_sufficiency, spans.kl_necessity - spans.kl_sufficiency
+        )
+        assert np.allclose(
+            spans.delta_layer_sufficiency, spans.kl_layer_necessity - spans.kl_sufficiency
+        )
+        summary = pd.read_csv(root / prefix / "summary.csv")
+        assert len(summary.loc[summary.emotion.eq("__all__")]) == 2
+        assert "Median full-span ΔKL" in (root / prefix / "report.md").read_text()
+        assert (root / prefix / "figures/kl.png").exists()
+        plot = pd.read_csv(root / prefix / "plot_data/kl.csv")
+        assert len(plot) == 3 * len(spans)
+    assert (
+        experiment.store.read_json("compute_budget.json")["maximum_heldout_fidelity_conditions"]
+        == 24
+    )
+    before = checksum(root / "test/fidelity/span_metrics.parquet")
+    NeuronTransferExperiment(config, FidelityFakeRunner).run()
+    assert checksum(root / "test/fidelity/span_metrics.parquet") == before
+
+
+def test_fidelity_reports_no_qualifying_groups_without_loosening_gate(source):
+    pytest.importorskip("leidenalg")
+    config, _, _ = source
+
+    class UnchangedRunner(FidelityFakeRunner):
+        def fidelity_logits(self, info, specs):
+            return np.repeat(self.prompt_logits(info)[None], len(specs), axis=0)
+
+    config = replace(
+        config,
+        run_id="fidelity-empty",
+        selection_method="goodfire_fidelity",
+        attribution_target="next_token",
+        discovery_per_emotion=3,
+        selection_per_emotion=3,
+        hub_frequency_threshold=0.6,
+    )
+    experiment = NeuronTransferExperiment(config, UnchangedRunner)
+    root = experiment.run()
+    assert not experiment.store.read_json("shortlist.json")["communities"]
+    assert not (root / "predictions.parquet").exists()
+    assert (
+        "No supported communities passed the Goodfire fidelity gate"
+        in (root / "report.md").read_text()
+    )
+    assert (root / "selection/fidelity/report.md").exists()
 
 
 def test_full_pipeline_with_actual_leiden_resume_and_tamper_detection(source):

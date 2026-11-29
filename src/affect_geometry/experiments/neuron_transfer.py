@@ -12,6 +12,7 @@ from affect_geometry.classification.protocol import EMOTIONS
 from affect_geometry.data.classification_source import read_classification
 from affect_geometry.data.neuron_transfer import DonorRetriever, build_cohorts
 from affect_geometry.evaluation.emotion_labels import fixed_rival, margin, membership_top1
+from affect_geometry.evaluation.neuron_fidelity import FidelityEvaluator
 from affect_geometry.evaluation.neuron_transfer import NativeNeuronRunner
 from affect_geometry.interventions.neuron_patching import zero_values
 from affect_geometry.logging import get_logger, progress
@@ -19,6 +20,11 @@ from affect_geometry.neurons.communities import (
     control_members,
     discover_communities,
     select_communities,
+)
+from affect_geometry.neurons.fidelity import (
+    identify_hubs,
+    select_fidelity_communities,
+    summarize_fidelity,
 )
 from affect_geometry.neurons.graph import census, incidence
 from affect_geometry.persistence.correctness_geometry import checksum, fingerprint
@@ -90,7 +96,7 @@ class NeuronTransferExperiment:
             except importlib.metadata.PackageNotFoundError:
                 software[name] = None
         metadata = dict(
-            experiment="exp5_neuron_transfer_v1",
+            experiment="exp5_neuron_transfer_v3",
             config=config.to_dict(),
             source_manifest=self.source_manifest,
             source_audit=audit,
@@ -334,12 +340,40 @@ class NeuronTransferExperiment:
                 "signed_contribution",
                 "importance",
                 "rank",
+                "attribution_target",
+                "target_token_id",
             ],
         )
         return [
             path,
             self.store.parquet("attribution.parquet", table),
             self.store.parquet("importance_means.parquet", means),
+            *self._save_hubs(table, frame),
+        ]
+
+    def _save_hubs(self, attributions, discovery):
+        frequencies = identify_hubs(
+            attributions, discovery.sample_id, self.config.hub_frequency_threshold
+        )
+        members = (
+            frequencies.loc[frequencies.is_hub, ["layer", "channel"]].values.tolist()
+            if len(frequencies)
+            else []
+        )
+        if self.config.selection_method == "margin_legacy":
+            members = []
+        return [
+            self.store.csv("hub_frequencies.csv", frequencies),
+            self.store.json(
+                "hubs.json",
+                dict(
+                    members=members,
+                    threshold=self.config.hub_frequency_threshold,
+                    comparison="strictly_greater",
+                    discovery_prompts=len(discovery),
+                    attribution_target=self.config.attribution_target,
+                ),
+            ),
         ]
 
     def graph(self):
@@ -367,7 +401,9 @@ class NeuronTransferExperiment:
 
             edges, metadata = census(matrices, self.config, save_tile, cached_tile)
             identity = {key: self.source_manifest[key] for key in ("model_id", "model_revision")}
-            candidates = discover_communities(edges, attrs, identity, self.config)
+            candidates = discover_communities(
+                edges, attrs, identity, self.config, self.store.read_json("hubs.json")["members"]
+            )
         return [
             self.store.parquet("graph_edges.parquet", edges),
             self.store.json("graph_null_manifest.json", metadata),
@@ -375,6 +411,11 @@ class NeuronTransferExperiment:
         ]
 
     def select(self):
+        if self.config.selection_method == "goodfire_fidelity":
+            return self.select_fidelity()
+        return self.select_margin_legacy()
+
+    def select_margin_legacy(self):
         candidates = self.store.read_json("communities.json")[: self.config.candidate_budget]
         rows = self.frame("selection.parquet")
         effects, controls = [], {}
@@ -438,9 +479,131 @@ class NeuronTransferExperiment:
                     primary=shortlist[0]["community_id"] if shortlist else None,
                     tolerance=tolerance,
                     status="selected" if shortlist else "no_supported_communities",
+                    selection_method="margin_legacy",
                 ),
             ),
         ]
+
+    def _fidelity_panel(self, rows, candidates, prefix):
+        from affect_geometry.reporting.neuron_fidelity import span_schema
+
+        hubs = self.store.read_json("hubs.json")["members"]
+        names = ("attributions", "conditions", "spans", "prompts")
+        with (
+            self.ledger(f"{prefix}/attributions.sqlite") as attrs,
+            self.ledger(f"{prefix}/conditions.sqlite") as conditions,
+            self.ledger(f"{prefix}/spans.sqlite") as spans,
+            self.ledger(f"{prefix}/prompts.sqlite") as prompts,
+        ):
+            evaluator = FidelityEvaluator(
+                self.config, lambda: self.runner, attrs, conditions, spans, prompts
+            )
+            for row in progress(
+                _records(rows), description=f"Testing fidelity ({prefix})", unit="comment"
+            ):
+                evaluator.evaluate(row, candidates, hubs)
+            schema = span_schema()
+            prompt_frame = pd.DataFrame(
+                prompts.rows(),
+                columns=[
+                    "community_id",
+                    "sample_id",
+                    "emotion",
+                    "eligible",
+                    "passed",
+                    "tested_spans",
+                    "certified_spans",
+                    "widest_layers",
+                ],
+            )
+            full_spans = pd.DataFrame(
+                (r for r in spans.rows() if r["full_span"]), columns=schema.names
+            )
+            summary = summarize_fidelity(candidates, prompt_frame, full_spans)
+            paths = [
+                self.store.stream_parquet(f"{prefix}/span_metrics.parquet", spans.rows(), schema),
+                self.store.parquet(f"{prefix}/prompt_metrics.parquet", prompt_frame),
+                self.store.csv(f"{prefix}/summary.csv", summary),
+            ]
+        paths.extend(self.store.root / f"{prefix}/{name}.sqlite" for name in names)
+        paths.append(
+            self.store.json(
+                f"{prefix}/protocol.json",
+                dict(
+                    algorithm="goodfire_fidelity_v1",
+                    upstream_commit="f0fc9db972992ac00598812f998c5ce26ff9f4db",
+                    reference_blobs=dict(
+                        subspan="d565afe38670b29d8033eb64f1dec5d805b57506",
+                        span_local="d5241ae7d0f9c275e47a1d3c4b7732be9885428c",
+                        hubs="503c7a85f8d30e9aa03721d2bd9613009a81c7b3",
+                    ),
+                    divergence="KL(clean || intervened), full vocabulary, natural log",
+                    intervention="native MLP pre-down; final prompt position only; zero ablation",
+                    subspans="every contiguous slice of sorted member layers; gaps stay active",
+                    whole_community_necessity_prerequisite=True,
+                    attribution_target=self.config.attribution_target,
+                    prompts=len(rows),
+                    candidates=len(candidates),
+                    hubs=hubs,
+                    thresholds=dict(
+                        necessity=self.config.fidelity_tau_necessity,
+                        sufficiency=self.config.fidelity_tau_sufficiency,
+                        layer_necessity=self.config.fidelity_tau_layer,
+                    ),
+                ),
+            )
+        )
+        return prompt_frame, full_spans, summary, paths
+
+    def select_fidelity(self):
+        from affect_geometry.reporting.neuron_fidelity import write_fidelity_report
+
+        candidates = self.store.read_json("communities.json")[: self.config.candidate_budget]
+        rows = self.frame("selection.parquet")
+        prompts, spans, summary, paths = self._fidelity_panel(
+            rows, candidates, "selection/fidelity"
+        )
+        shortlist = select_fidelity_communities(candidates, prompts, self.config)
+        controls = {}
+        if shortlist:
+            widths = {
+                int(k): v for k, v in self.store.read_json("architecture.json")["widths"].items()
+            }
+            means = self.frame("importance_means.parquet")
+            hubs = self.store.read_json("hubs.json")["members"]
+            controls = {
+                c["community_id"]: control_members(c, widths, means, self.config.seed, hubs)
+                for c in shortlist
+            }
+        paths.extend(
+            [
+                self.store.json("controls.json", controls),
+                self.store.csv("community_support.csv", summary),
+                self.store.json(
+                    "shortlist.json",
+                    dict(
+                        communities=shortlist,
+                        primary=shortlist[0]["community_id"] if shortlist else None,
+                        status="selected" if shortlist else "no_supported_communities",
+                        selection_method="goodfire_fidelity",
+                        minimum_certified_prompts=self.config.fidelity_min_prompts,
+                        selection_panel="disjoint_training",
+                        hub_frequency_threshold=self.config.hub_frequency_threshold,
+                        thresholds=dict(
+                            necessity=self.config.fidelity_tau_necessity,
+                            sufficiency=self.config.fidelity_tau_sufficiency,
+                            layer_necessity=self.config.fidelity_tau_layer,
+                        ),
+                    ),
+                ),
+            ]
+        )
+        paths.extend(
+            write_fidelity_report(
+                self.store, self.config, "selection/fidelity", summary, spans, shortlist
+            )
+        )
+        return paths
 
     def _screen_heldout(self, candidates):
         selected, audit = [], []
@@ -510,6 +673,7 @@ class NeuronTransferExperiment:
             config=self.config.to_dict(),
             shortlist=shortlist,
             controls=self.store.read_json("controls.json"),
+            hubs=self.store.read_json("hubs.json"),
             donor_ids=bank.sample_id.tolist(),
             test_ids=test.sample_id.tolist(),
             alternative_labels=self.store.read_json("alternative_labels.json"),
@@ -536,6 +700,18 @@ class NeuronTransferExperiment:
                 "Smoke timing is not a GPU-hour guarantee."
             ),
         )
+        if self.config.selection_method == "goodfire_fidelity":
+            spans = sum(
+                len(layers) * (len(layers) + 1) // 2
+                for community in shortlist["communities"]
+                for layers in [{v[0] for v in community["members"]}]
+            )
+            workload["maximum_heldout_fidelity_conditions"] = 3 * size * spans
+            workload["fidelity_condition_bound_note"] = (
+                "Three masks per member-layer subspan and eligible prompt. "
+                "Top-k eligibility and shared layer-only masks reduce this bound. "
+                "Fidelity passes are excluded from the smoke linear timing estimate."
+            )
         if groups and components:
             generation = float(np.mean(components["generation"]))
             scoring = float(np.mean(components["baseline_28_path_scoring"]))
@@ -780,6 +956,18 @@ class NeuronTransferExperiment:
                     self.store.parquet("donor_pairs.parquet", pairs.frame()),
                     self.store.parquet("test_ablation_effects.parquet", ablations.frame()),
                 ]
+            )
+        if self.config.selection_method == "goodfire_fidelity":
+            from affect_geometry.reporting.neuron_fidelity import write_fidelity_report
+
+            _, spans, summary, fidelity_paths = self._fidelity_panel(
+                rows, communities, "test/fidelity"
+            )
+            paths.extend(fidelity_paths)
+            paths.extend(
+                write_fidelity_report(
+                    self.store, self.config, "test/fidelity", summary, spans, communities
+                )
             )
         paths.extend(
             self.store.root / f"test/{name}.sqlite"

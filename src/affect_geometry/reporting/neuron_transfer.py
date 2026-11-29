@@ -267,12 +267,23 @@ def write_report(store, config):
     shortlist = store.read_json("shortlist.json")
     communities = shortlist["communities"]
     if not communities:
+        qualification = (
+            " passed the Goodfire fidelity gate"
+            if config.selection_method == "goodfire_fidelity"
+            else " qualified on training data"
+        )
         path = store._write(
             "report.md",
             lambda p: p.write_text(
-                "# EXP5 discovery finding\n\nNo supported communities qualified on training data.\n"
+                f"# EXP5 discovery finding\n\nNo supported communities{qualification}.\n"
                 "Test interventions were not run. This does not establish an absence "
                 "of sparse mechanisms.\n"
+                + (
+                    "\nSee selection/fidelity/report.md for hub counts, "
+                    "individual KL tests, and coverage.\n"
+                    if config.selection_method == "goodfire_fidelity"
+                    else ""
+                )
             ),
         )
         return [path]
@@ -447,6 +458,8 @@ def write_report(store, config):
     result = primary_row.iloc[0]
     text = (
         "# EXP5: oracle-guided transfer\n\n"
+        f"Community selection: `{config.selection_method}`; "
+        f"attribution target: `{config.attribution_target}`.\n\n"
         f"Scope is {store.manifest['inference_scope']}. Held-out sample size is {len(baseline)}. "
         f"Frozen communities: {len(communities)}. Primary: `{primary}`.\n\n"
         f"The sample contains {correct} correct and {len(baseline) - correct} incorrect "
@@ -478,6 +491,13 @@ def write_report(store, config):
         "See metrics.csv, per_label_metrics.csv, primary_contrasts.csv, donor_usage.csv, "
         "score_diagnostics.csv, heldout_ablation_summary.csv, edit_norm_summary.csv, "
         "and the raw condition/path/norm records.\n"
+        + (
+            "\nGoodfire fidelity KL distributions and pass coverage are reported in "
+            "selection/fidelity/report.md and test/fidelity/report.md. Held-out fidelity "
+            "does not revise selection or prove donor transferability.\n"
+            if config.selection_method == "goodfire_fidelity"
+            else ""
+        )
     )
     paths.append(store._write("report.md", lambda p: p.write_text(text)))
     return paths

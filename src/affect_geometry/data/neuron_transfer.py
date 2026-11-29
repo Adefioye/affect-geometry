@@ -63,7 +63,12 @@ def build_cohorts(rows, config):
     bank = train[train.correct & ~train.duplicate_group.isin(conflict)]
     bank = bank.sort_values("sample_id").drop_duplicates("duplicate_group")
     discovery = capped_by_label(bank, config.discovery_per_emotion, config.seed, "discovery")
-    selection = capped_by_label(discovery, config.selection_per_emotion, config.seed, "selection")
+    selection_bank = discovery
+    if config.selection_method == "goodfire_fidelity":
+        selection_bank = bank[~bank.duplicate_group.isin(discovery.duplicate_group)]
+    selection = capped_by_label(
+        selection_bank, config.selection_per_emotion, config.seed, "selection"
+    )
     test = order_heldout_candidates(rows, config)
     audit = rows[["sample_id", "source_split", "emotion", "duplicate_group"]].copy()
     all_counts = rows.groupby("duplicate_group").emotion.nunique()

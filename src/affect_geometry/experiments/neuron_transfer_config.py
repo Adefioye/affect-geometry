@@ -28,6 +28,13 @@ class NeuronTransferConfig:
     maximum_size: int = 128
     candidate_budget: int = 100
     community_budget: int = 20
+    selection_method: str = "goodfire_fidelity"
+    attribution_target: str = "next_token"
+    hub_frequency_threshold: float = 0.20
+    fidelity_tau_necessity: float = 0.7
+    fidelity_tau_sufficiency: float = 0.2
+    fidelity_tau_layer: float = 0.7
+    fidelity_min_prompts: int = 1
     minimum_effect_examples: int = 5
     maximum_overlap: float = 0.80
     donor_attempts: int = 5
@@ -59,6 +66,7 @@ class NeuronTransferConfig:
             "maximum_size",
             "candidate_budget",
             "community_budget",
+            "fidelity_min_prompts",
             "minimum_effect_examples",
             "donor_attempts",
             "score_batch_size",
@@ -69,14 +77,26 @@ class NeuronTransferConfig:
                 raise ValueError(f"Invalid positive integer: {key}")
         if self.community_budget > 20 or self.candidate_budget > 100:
             raise ValueError("EXP5 budgets are at most 20 communities and 100 candidates")
+        if self.selection_method not in {"goodfire_fidelity", "margin_legacy"}:
+            raise ValueError("Unknown community selection method")
+        if self.attribution_target not in {"next_token", "gold_label_path"}:
+            raise ValueError("Unknown attribution target")
+        if not 0 < self.hub_frequency_threshold < 1:
+            raise ValueError("Hub frequency threshold must be between zero and one")
+        for name in ("fidelity_tau_necessity", "fidelity_tau_sufficiency", "fidelity_tau_layer"):
+            if not isfinite(getattr(self, name)) or getattr(self, name) < 0:
+                raise ValueError(f"Invalid KL threshold: {name}")
         if self.discovery_per_emotion > 50 or self.selection_per_emotion > 10:
             raise ValueError("EXP5 caps are 50 discovery and 10 selection examples per label")
         if self.test_per_outcome > 100:
             raise ValueError("EXP5 caps the held-out sample at 100 per saved correctness outcome")
         if self.smoke_size > 32 or self.donor_attempts > 5:
             raise ValueError("EXP5 caps are 32 smoke comments and five donor attempts")
-        if self.selection_per_emotion > self.discovery_per_emotion:
-            raise ValueError("Selection panel must fit inside discovery")
+        if (
+            self.selection_method == "margin_legacy"
+            and self.selection_per_emotion > self.discovery_per_emotion
+        ):
+            raise ValueError("Legacy selection panel must fit inside discovery")
         if self.null_replicates < 2 or self.bootstrap_replicates < 2:
             raise ValueError("At least two null/bootstrap replicates are required")
         if not 2 <= self.minimum_size <= self.maximum_size <= 128:
