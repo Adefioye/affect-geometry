@@ -50,6 +50,10 @@ class EmotionLabelScorer:
         return {label: asdict(path) for label, path in self.paths.items()}
 
     def forward_paths(self, prompt_ids, labels):
+        return dict(zip(labels, self.forward_path_batch(prompt_ids, labels), strict=True))
+
+    def forward_path_batch(self, prompt_ids, labels):
+        """One result per row, preserving repeated labels for batched intervention arms."""
         if not prompt_ids:
             raise ValueError("A nonempty pre-answer prompt is required")
         identity = tuple(prompt_ids)
@@ -88,11 +92,11 @@ class EmotionLabelScorer:
         # Convert only continuation-prediction positions, not full prompt-vocabulary tensors.
         logits = output.logits[:, len(prompt_ids) - 1 :].float()
         logp = logits.log_softmax(-1)
-        result = {}
+        result = []
         for i, label in enumerate(labels):
             target = torch.tensor(self.paths[label].ids, device=self.device)
             values = logp[i, torch.arange(len(target), device=self.device), target]
-            result[label] = (values[:-1].sum(), values[-1])
+            result.append((values[:-1].sum(), values[-1]))
         return result
 
     def score(self, prompt_ids, labels=None, patch_factory=None):
