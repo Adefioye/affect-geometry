@@ -1,5 +1,6 @@
 """Frozen input policy, mixed scheduling, partial reports, and resume without recomputation."""
 
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -231,6 +232,34 @@ def test_both_replays_metrics_abstentions_and_resume(replay_source, tmp_path):
     NeuronReplayExperiment(replay_source, config, forbidden).run()
     with pytest.raises(ValueError, match="provenance changed"):
         NeuronReplayExperiment(replay_source, replace(config, alphas=(0.5,)), forbidden)
+
+
+def test_top5_transfer_only_completes_with_only_requested_strengths(replay_source, tmp_path):
+    ReplayRunner.calls, ReplayRunner.coordinate_calls, ReplayRunner.fail_at = [], [], None
+    config = ReplayConfig(
+        output_root=str(tmp_path),
+        experiments=("top5",),
+        alphas=(2.5, 3.0, 3.5, 4.0),
+        transfer_only=True,
+    )
+    plan = replay_plan(replay_source, config)
+    assert set(plan["experiments"]) == {"top5"}
+    assert plan["experiments"]["top5"]["conditions"] == 16
+    assert plan["experiments"]["top5"]["inference_conditions"] == 8
+    assert plan["top5_nonmember_policy"] == {"donor_transfer": "unchanged"}
+
+    NeuronReplayExperiment(replay_source, config, ReplayRunner).run()
+
+    edits = [edit for batch in ReplayRunner.calls for edit in batch if edit is not None]
+    assert len(edits) == 8 and all(not edit.mask_others for edit in edits)
+    assert {edit.alpha for edit in edits} == set(config.alphas)
+    metrics = pd.read_csv(config.root / "metrics.csv")
+    assert metrics.experiment.eq("top5").all() and metrics.condition.eq("donor_transfer").all()
+    assert set(metrics.alpha) == set(config.alphas)
+    assert json.loads((config.root / "status.json").read_text()) == dict(
+        complete=True, expected_conditions=8, completed_conditions=8, recorded_predictions=16
+    )
+    assert not (config.root / "community").exists()
 
 
 def test_interruption_exports_partial_then_resumes_missing_conditions(replay_source, tmp_path):

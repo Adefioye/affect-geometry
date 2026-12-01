@@ -31,6 +31,9 @@ def main(argv=None):
     parser.add_argument("--experiments", choices=("both", "community", "top5"), default="both")
     parser.add_argument("--alphas", type=float, nargs="+", default=[0.5, 1, 1.5, 2])
     parser.add_argument(
+        "--transfer-only", action="store_true", help="Skip the training top-five mask condition"
+    )
+    parser.add_argument(
         "--condition-batch-size", type=int, default=ReplayConfig.condition_batch_size
     )
     parser.add_argument("--score-batch-size", type=int, default=32)
@@ -46,6 +49,7 @@ def main(argv=None):
         output_root=args.output_root,
         alphas=tuple(args.alphas),
         experiments=("community", "top5") if args.experiments == "both" else (args.experiments,),
+        transfer_only=args.transfer_only,
         condition_batch_size=args.condition_batch_size,
         score_batch_size=args.score_batch_size,
         device=args.device,

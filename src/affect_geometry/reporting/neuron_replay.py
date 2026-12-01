@@ -145,7 +145,7 @@ def write_replay_report(store, source, config, ledgers):
     table = pd.DataFrame(metrics) if metrics else pd.DataFrame(columns=columns)
     store.csv("metrics.csv", table)
     expected_conditions = len(source.communities) * len(config.alphas) * len(config.experiments)
-    expected_conditions += "top5" in config.experiments
+    expected_conditions += config.run_mask_only
     complete = table
     complete_run = len(complete) == expected_conditions and complete.complete.all()
     store.json(
@@ -168,23 +168,36 @@ def write_replay_report(store, source, config, ledgers):
         f"Unedited strict accuracy: {100 * baseline.correct.mean():.1f}%; "
         f"membership top-1: {100 * baseline.membership_top1_correct.mean():.1f}%.",
         "",
-        "Both experiments share the frozen recipients, donor renderings, and native label paths. "
-        "Only the final prompt position is edited; later decoding is untouched. No fidelity tests, "
-        "attribution, donor search, or additional ablations are run.",
+        "The replays use the frozen recipients, donor renderings, and native label paths. "
+        "Edits apply at the final prompt position.",
         "",
-        f"The community arm always patches the **{len(source.neuron_sets['community'])}-neuron "
-        "union of all seven saved communities**. The top-five arm always uses the "
-        f"**{len(source.neuron_sets['top5'])}-neuron union of top-five-per-layer records across "
-        f"all {len(source.discovery)} correct discovery prompts**, not an individual donor's or "
-        "recipient's top five. The same fixed coordinates are used on donor and recipient.",
-        "",
+    ]
+    if "community" in config.experiments:
+        lines += [
+            f"Community transfer patches the **{len(source.neuron_sets['community'])}-neuron "
+            f"union of all {len(source.communities)} saved communities**.",
+            "",
+        ]
+    if "top5" in config.experiments:
+        lines += [
+            "Training top-five transfer patches the "
+            f"**{len(source.neuron_sets['top5'])}-neuron union of top-five-per-layer records "
+            f"across all {len(source.discovery)} correct discovery prompts**. "
+            "It uses the same fixed coordinates on donor and recipient.",
+            "",
+        ]
+    if config.run_mask_only:
+        lines += [
+            "The global mask at alpha=0 zeros nonmembers and retains the recipient's values "
+            "inside the training union. It runs once per recipient.",
+            "",
+        ]
+    lines += [
         "Each original community ID now labels only its archived DONOR POLICY; it does not limit "
         "the patched neuron set. Results remain separate by policy to preserve the original "
         "donor choices without silently selecting a new donor. Identical donor/recipient/strength "
         "conditions are inferred once and reused across policies.",
         "",
-        "Only alpha=0 (global_mask) zeros nonmembers and retains the recipient's values in the "
-        "training union. It runs once per recipient, including recipients without donors. "
         "Positive-strength transfers keep other recipient channels active. Missing transfer "
         "donors retain baseline outputs. Alpha>1 extrapolates beyond the donor.",
         "",
@@ -211,8 +224,8 @@ def write_replay_report(store, source, config, ledgers):
         "points. Partial rows use only their completed prompts and the matching baseline "
         "subset; their denominators are explicit. No confidence or population improvement "
         "claim is made by this exploratory sweep of a previously inspected, balanced test "
-        "cohort with gold-guided donors. Both interventions use fixed unions; differences "
-        "between policy rows reflect the original donor choices and coverage.",
+        "cohort with gold-guided donors. Differences between policy rows reflect the original "
+        "donor choices and coverage.",
         "",
         "Sources: manifest.json records the pinned Hub commit (or local source checksums), "
         "model revision, settings, code and software. See plan.json, baseline_checks.json, "

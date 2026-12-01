@@ -30,6 +30,7 @@ class ReplayConfig:
     device: str = "auto"
     baseline_checks: int = 2
     report_every: int = 10
+    transfer_only: bool = False
 
     def __post_init__(self):
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", self.run_id):
@@ -54,6 +55,10 @@ class ReplayConfig:
     def root(self):
         return Path(self.output_root) / self.run_id
 
+    @property
+    def run_mask_only(self):
+        return "top5" in self.experiments and not self.transfer_only
+
 
 def condition_key(donor_policy_id, sample_id, alpha):
     return f"{donor_policy_id}:{sample_id}:{float(alpha).hex()}"
@@ -61,7 +66,7 @@ def condition_key(donor_policy_id, sample_id, alpha):
 
 def replay_tasks(source, config, row):
     """Every donor policy edits the same fixed union; masking alone needs no donor."""
-    if "top5" in config.experiments:
+    if config.run_mask_only:
         members = source.neuron_sets["top5"]
         yield dict(
             experiment="top5",
@@ -112,11 +117,12 @@ def replay_plan(source, config):
         if pair["donor_id"] is not None
     }
     conditions = len(source.pairs) * len(config.alphas)
+    mask_conditions = len(source.test) if config.run_mask_only else 0
     capture_members = set().union(*(source.neuron_sets[name] for name in config.experiments))
     missing = sum(
         not capture_members <= donor["coordinates"].keys() for donor in source.donors.values()
     )
-    return dict(
+    plan = dict(
         test_prompts=len(source.test),
         communities=len(source.communities),
         donor_policies=len(source.communities),
@@ -128,22 +134,29 @@ def replay_plan(source, config):
         abstaining_pairs=len(source.pairs) - covered,
         experiments={
             name: dict(
-                conditions=conditions + (len(source.test) if name == "top5" else 0),
+                conditions=conditions + (mask_conditions if name == "top5" else 0),
                 inference_conditions=len(unique_pairs) * len(config.alphas)
-                + (len(source.test) if name == "top5" else 0),
+                + (mask_conditions if name == "top5" else 0),
                 reused_abstentions=(len(source.pairs) - covered) * len(config.alphas),
                 reused_duplicate_donors=(covered - len(unique_pairs)) * len(config.alphas),
             )
             for name in config.experiments
         },
         strengths=list(config.alphas),
-        mask_only_alpha=0.0,
-        mask_only_donor_policy="global_mask",
-        top5_nonmember_policy=dict(mask_only="zero", donor_transfer="unchanged"),
         patch_position="final_prompt_position_only",
         fidelity=False,
-        scheduling="mixed_experiment_batches_one_shared_model",
+        scheduling=(
+            "mixed_experiment_batches_one_shared_model"
+            if len(config.experiments) > 1
+            else "single_experiment_batches_one_shared_model"
+        ),
     )
+    if "top5" in config.experiments:
+        plan["top5_nonmember_policy"] = dict(donor_transfer="unchanged")
+    if config.run_mask_only:
+        plan.update(mask_only_alpha=0.0, mask_only_donor_policy="global_mask")
+        plan["top5_nonmember_policy"]["mask_only"] = "zero"
+    return plan
 
 
 class NeuronReplayExperiment:
@@ -342,6 +355,10 @@ class NeuronReplayExperiment:
         # Keep the imported comparison data self-contained in the new run.
         self.store.parquet("baseline_predictions.parquet", self.source.baseline_predictions)
         self.store.parquet("baseline_path_scores.parquet", self.source.baseline_paths)
+        experiment_names = {"community": "community union", "top5": "training top-five union"}
+        description = "Replaying " + " and ".join(
+            experiment_names[name] for name in self.config.experiments
+        )
         with ExitStack() as stack:
             coordinate_ledger = stack.enter_context(
                 RecordLedger(
@@ -362,7 +379,7 @@ class NeuronReplayExperiment:
                 for index, row in enumerate(
                     progress(
                         self.source.test.to_dict("records"),
-                        description="Replaying community + training-top-five unions",
+                        description=description,
                         unit="prompt",
                     ),
                     1,
