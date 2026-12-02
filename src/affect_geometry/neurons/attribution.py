@@ -8,8 +8,11 @@ def attribute(adapter, scorer, prompt_ids, gold, top_k=5, totals=None, target="g
         target_token = None
         if target == "next_token":
             ids = torch.tensor([prompt_ids], device=scorer.device)
+            kwargs = {"logits_to_keep": 1} if adapter.model.config.model_type == "apertus" else {}
             logits = (
-                adapter.model(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False)
+                adapter.model(
+                    input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False, **kwargs
+                )
                 .logits[0, -1]
                 .float()
             )
@@ -24,30 +27,42 @@ def attribute(adapter, scorer, prompt_ids, gold, top_k=5, totals=None, target="g
         if not tensors or not loss.requires_grad:
             raise RuntimeError("Attribution is disconnected from the native loss path")
         derivatives = torch.autograd.grad(loss, tensors)
-        records = []
-        position = len(prompt_ids) - 1
-        for layer, tensor, derivative in zip(sorted(captured), tensors, derivatives, strict=True):
-            a = tensor[0, position].detach().float()
-            g = derivative[0, position].detach().float()
-            signed = a * g
-            if not torch.isfinite(signed).all() or not torch.isfinite(g).all():
-                raise ValueError("Nonfinite attribution")
-            if totals is not None:
-                totals[layer] = signed.abs().cpu().numpy()
-            order = torch.argsort(signed.abs(), descending=True, stable=True)[:top_k]
-            for rank, channel in enumerate(order.tolist()):
-                records.append(
-                    dict(
-                        layer=layer,
-                        channel=channel,
-                        activation=float(a[channel]),
-                        gradient=float(g[channel]),
-                        signed_contribution=float(signed[channel]),
-                        importance=float(signed[channel].abs()),
-                        rank=rank,
-                        attribution_target=target,
-                        target_token_id=target_token,
-                    )
+    return rank_neurons(
+        captured,
+        derivatives,
+        len(prompt_ids) - 1,
+        top_k,
+        target=target,
+        target_token=target_token,
+        totals=totals,
+    )
+
+
+def rank_neurons(captured, derivatives, position, top_k, *, target, target_token, totals=None):
+    records = []
+    for layer, derivative in zip(sorted(captured), derivatives, strict=True):
+        activation = captured[layer][0, position].detach().float()
+        gradient = derivative[0, position].detach().float()
+        signed = activation * gradient
+        magnitude = signed.abs()
+        if not (torch.isfinite(signed) & torch.isfinite(gradient)).all():
+            raise ValueError("Nonfinite attribution")
+        if totals is not None:
+            totals[layer] = magnitude.cpu().numpy()
+        order = torch.argsort(magnitude, descending=True, stable=True)[:top_k]
+        values = torch.stack((activation[order], gradient[order], signed[order]), dim=1).tolist()
+        for rank, (channel, (act, grad, contribution)) in enumerate(zip(order.tolist(), values)):
+            records.append(
+                dict(
+                    layer=layer,
+                    channel=channel,
+                    activation=act,
+                    gradient=grad,
+                    signed_contribution=contribution,
+                    importance=abs(contribution),
+                    rank=rank,
+                    attribution_target=target,
+                    target_token_id=target_token,
                 )
-    captured.clear()
+            )
     return records

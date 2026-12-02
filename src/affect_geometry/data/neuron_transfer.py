@@ -30,6 +30,13 @@ def capped_by_label(frame, cap, seed, purpose):
     )
 
 
+def strict_correct_training_bank(train):
+    counts = train.groupby("duplicate_group").emotion.nunique()
+    conflict = set(counts[counts.gt(1)].index)
+    bank = train[train.correct & ~train.duplicate_group.isin(conflict)]
+    return bank.sort_values("sample_id").drop_duplicates("duplicate_group")
+
+
 def order_heldout_candidates(rows, config):
     heldout = rows[rows.source_split.eq("test")].sort_values("sample_id")
     strata = []
@@ -58,10 +65,7 @@ def build_cohorts(rows, config):
             raise ValueError("Saved strict correctness disagrees with EXP2 parsing")
     rows["duplicate_group"] = rows.text.map(normalize_text).map(digest)
     train = rows[rows.source_split.eq("train")].copy()
-    counts = train.groupby("duplicate_group").emotion.nunique()
-    conflict = set(counts[counts.gt(1)].index)
-    bank = train[train.correct & ~train.duplicate_group.isin(conflict)]
-    bank = bank.sort_values("sample_id").drop_duplicates("duplicate_group")
+    bank = strict_correct_training_bank(train)
     discovery = capped_by_label(bank, config.discovery_per_emotion, config.seed, "discovery")
     selection_bank = discovery
     if config.selection_method == "goodfire_fidelity":

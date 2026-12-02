@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run EXP6 donor-free head and neuron scaling."""
+"""Run EXP6 donor-free activation scaling."""
 
 from affect_geometry.neurons.scaling_cli import main
 

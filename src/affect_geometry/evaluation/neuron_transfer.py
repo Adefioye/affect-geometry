@@ -47,14 +47,20 @@ class NativeNeuronRunner:
         )
 
     def encode(self, row, menu=None):
-        payload, order = prompt(row, self.manifest["seed"], label_order=menu)
-        rendered = (
-            self.tokenizer.apply_chat_template(
-                [{"role": "user", "content": payload}], tokenize=False, add_generation_prompt=True
+        if menu is None and getattr(self.config, "use_archived_prompts", False):
+            # Apertus's chat template inserts the date at render time.
+            rendered, order = row["rendered_prompt"], list(row["label_order"])
+        else:
+            payload, order = prompt(row, self.manifest["seed"], label_order=menu)
+            rendered = (
+                self.tokenizer.apply_chat_template(
+                    [{"role": "user", "content": payload}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                if self.manifest["chat"]
+                else payload
             )
-            if self.manifest["chat"]
-            else payload
-        )
         ids = self.tokenizer.encode(rendered, add_special_tokens=not self.manifest["chat"])
         if menu is None:
             if digest(rendered) != row["prompt_hash"] or rendered != row["rendered_prompt"]:

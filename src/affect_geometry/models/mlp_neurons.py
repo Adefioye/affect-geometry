@@ -1,4 +1,4 @@
-"""Architecture-checked access to native post-gating, pre-down-projection channels."""
+"""Architecture-checked access to native MLP channels before down projection."""
 
 from contextlib import contextmanager
 
@@ -9,8 +9,8 @@ from affect_geometry.models.huggingface import decoder_layers
 
 class NativeMLPNeurons:
     def __init__(self, model):
-        if model.config.model_type not in {"olmo2", "llama"}:
-            raise ValueError(f"No validated EXP5 adapter for {model.config.model_type}")
+        if model.config.model_type not in {"olmo2", "llama", "gemma2", "apertus"}:
+            raise ValueError(f"No validated native MLP adapter for {model.config.model_type}")
         self.model = model
         self.modules = {}
         self.widths = {}

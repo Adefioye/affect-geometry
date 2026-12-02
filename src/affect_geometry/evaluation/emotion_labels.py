@@ -88,9 +88,17 @@ class EmotionLabelScorer:
         for i, sequence in enumerate(sequences):
             ids[i, : len(sequence)] = torch.tensor(sequence, device=self.device)
             mask[i, : len(sequence)] = 1
-        output = self.model(input_ids=ids, attention_mask=mask, use_cache=False)
         # Convert only continuation-prediction positions, not full prompt-vocabulary tensors.
-        logits = output.logits[:, len(prompt_ids) - 1 :].float()
+        start = len(prompt_ids) - 1
+        if getattr(self.model.config, "model_type", None) in {"apertus", "gemma2"}:
+            # Project only the needed positions through these large vocabularies.
+            output = self.model(
+                input_ids=ids, attention_mask=mask, use_cache=False, logits_to_keep=width - start
+            )
+            logits = output.logits.float()
+        else:
+            output = self.model(input_ids=ids, attention_mask=mask, use_cache=False)
+            logits = output.logits[:, start:].float()
         logp = logits.log_softmax(-1)
         result = []
         for i, label in enumerate(labels):

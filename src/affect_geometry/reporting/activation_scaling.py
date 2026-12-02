@@ -61,6 +61,8 @@ def export_split(store, split, records, baseline, conditions):
 
 def named_arms(pair):
     heads, neurons = pair
+    if heads == 1:
+        return dict(baseline=(1, 1), neurons_only=(1, neurons))
     return dict(
         baseline=(1, 1),
         heads_only=(heads, 1),
@@ -69,12 +71,14 @@ def named_arms(pair):
     )
 
 
-def choose_gains(metrics):
-    """Select one pair so that the four final arms form a genuine factorial comparison."""
-    joint = metrics.loc[metrics.head_gain.ne(1) & metrics.neuron_gain.ne(1)].copy()
-    joint["mean_accuracy"] = (joint.strict_accuracy + joint.membership_top1_accuracy) / 2
-    joint["gain_distance"] = (joint.head_gain - 1).abs() + (joint.neuron_gain - 1).abs()
-    best = joint.sort_values(
+def choose_gains(metrics, *, scale_heads=True):
+    """Select validation gains with every requested intervention active."""
+    candidates = metrics.loc[metrics.head_gain.ne(1).eq(scale_heads) & metrics.neuron_gain.ne(1)]
+    candidates = candidates.assign(
+        mean_accuracy=(candidates.strict_accuracy + candidates.membership_top1_accuracy) / 2,
+        gain_distance=(candidates.head_gain - 1).abs() + (candidates.neuron_gain - 1).abs(),
+    )
+    best = candidates.sort_values(
         ["mean_accuracy", "membership_top1_accuracy", "gain_distance", "head_gain", "neuron_gain"],
         ascending=[False, False, True, True, True],
     ).iloc[0]

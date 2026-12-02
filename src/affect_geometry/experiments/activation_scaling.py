@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pandas as pd
 
-from affect_geometry.data.activation_scaling import ordered_stratum
+from affect_geometry.data.activation_scaling import Exp3ScalingSource, ordered_stratum
 from affect_geometry.evaluation.activation_scaling import NativeScalingRunner
 from affect_geometry.evaluation.emotion_labels import membership_top1
 from affect_geometry.logging import get_logger, progress
@@ -46,14 +46,19 @@ class ScalingConfig:
             if (
                 len(set(gains)) != len(gains)
                 or 1 not in gains
-                or len(gains) < 2
                 or any(not isfinite(gain) or gain <= 0 for gain in gains)
             ):
                 raise ValueError("Each gain grid needs distinct positive gains and a 1.0 baseline")
+        if len(self.neuron_gains) < 2:
+            raise ValueError("The neuron grid needs at least one non-baseline gain")
         if min(self.per_outcome, self.condition_batch_size, self.score_batch_size) < 1:
             raise ValueError("Cohort and batch sizes must be positive")
-        if self.heads_per_layer is not None and self.heads_per_layer < 1:
-            raise ValueError("The per-layer head cap must be positive")
+        if self.heads_per_layer is not None and (not self.scale_heads or self.heads_per_layer < 1):
+            raise ValueError("A positive per-layer head cap requires a head gain grid")
+
+    @property
+    def scale_heads(self):
+        return len(self.head_gains) > 1
 
     @property
     def root(self):
@@ -67,10 +72,14 @@ class ScalingConfig:
 
 
 def workload(source, population, config):
+    discover_neurons = isinstance(source, Exp3ScalingSource)
+    layer_count = source.layer_count if discover_neurons else len(source.widths)
+    attribution_rows = len(source.discovery) * layer_count * 5
     return dict(
         training_prompts=len(source.discovery),
-        training_neurons=len(source.neuron_sets["top5"]),
-        training_head_attribution_rows=len(source.discovery) * len(source.widths) * 5,
+        training_neurons=None if discover_neurons else len(source.neuron_sets["top5"]),
+        training_head_attribution_rows=attribution_rows if config.scale_heads else 0,
+        **({"training_neuron_attribution_rows": attribution_rows} if discover_neurons else {}),
         candidates={
             f"{split}_{'correct' if outcome else 'incorrect'}": len(
                 ordered_stratum(population, split, outcome, config.seed)
@@ -79,7 +88,7 @@ def workload(source, population, config):
         },
         comments_per_split=2 * config.per_outcome,
         validation_conditions=len(config.grid),
-        test_conditions=4,
+        test_conditions=4 if config.scale_heads else 2,
     )
 
 
@@ -88,7 +97,8 @@ class ActivationScalingExperiment:
         self.source, self.population, self.config = source, population, config
         self.factory = runner_factory or NativeScalingRunner
         self._runner = None
-        self.neurons = source.neuron_sets["top5"]
+        self.attribute_neurons = isinstance(source, Exp3ScalingSource)
+        self.neurons = None if self.attribute_neurons else source.neuron_sets["top5"]
         package = Path(__file__).resolve().parents[1]
         self.store = NeuronStore(
             config.root,
@@ -104,7 +114,11 @@ class ActivationScalingExperiment:
                 software={
                     name: version(name) for name in ("torch", "transformers", "pandas", "pyarrow")
                 },
-                neuron_set_sha256=fingerprint(self.neurons),
+                **(
+                    {"neuron_set_sha256": fingerprint(self.neurons)}
+                    if not self.attribute_neurons
+                    else {}
+                ),
                 selection="validation mean of strict accuracy and membership top-1",
             ),
         )
@@ -115,70 +129,129 @@ class ActivationScalingExperiment:
             native = SimpleNamespace(
                 **(
                     self.source.config
-                    | dict(device=self.config.device, score_batch_size=self.config.score_batch_size)
+                    | dict(
+                        device=self.config.device,
+                        score_batch_size=self.config.score_batch_size,
+                        scale_heads=self.config.scale_heads,
+                    )
                 )
             )
             runner = self.factory(native, self.source.source_manifest)
-            if runner.widths != self.source.widths:
-                raise ValueError("Native model architecture differs from EXP5")
-            if jsonable(runner.scorer.metadata()) != self.source.label_paths:
-                raise ValueError("Canonical label paths differ from the EXP5 archive")
+            if self.attribute_neurons:
+                if len(runner.widths) != self.source.layer_count:
+                    raise ValueError("Native model layer count differs from EXP3")
+                self.store.json("discovery/label_paths.json", runner.scorer.metadata())
+                architecture = dict(mlp_widths=runner.widths)
+                if self.config.scale_heads:
+                    architecture.update(
+                        heads_per_layer=runner.heads_per_layer,
+                        head_widths=runner.head_widths,
+                    )
+                self.store.json("discovery/architecture.json", architecture)
+            else:
+                if runner.widths != self.source.widths:
+                    raise ValueError("Native model architecture differs from EXP5")
+                if jsonable(runner.scorer.metadata()) != self.source.label_paths:
+                    raise ValueError("Canonical label paths differ from the EXP5 archive")
             self._runner = runner
         return self._runner
 
     def _ledger(self, path, **extra):
         return RecordLedger(self.store.root / path, dict(run=self.store.manifest, **extra))
 
-    def discover_heads(self):
+    def discover_masks(self):
         source = self.source
-        if set(source.target_tokens) != set(source.discovery.index):
-            raise ValueError("Frozen training attribution is missing next-token targets")
+        scale_heads = self.config.scale_heads
+        training = source.discovery.reset_index().sort_values("sample_id")
+        if self.attribute_neurons:
+            self.store.parquet("discovery/cohort.parquet", training)
+            targets = "attention heads and MLP neurons" if scale_heads else "MLP neurons"
+            layer_count = source.layer_count
+        else:
+            if scale_heads and set(source.target_tokens) != set(source.discovery.index):
+                raise ValueError("Frozen training attribution is missing next-token targets")
+            targets = "attention heads"
+            layer_count = len(source.widths)
+        top_k = 5
+        expected_rows = top_k * layer_count
+        heads, head_metadata = [], {}
         with self._ledger("discovery/records.sqlite") as ledger:
-            training = source.discovery.reset_index().sort_values("sample_id").to_dict("records")
-            for row in progress(
-                training, description="Attributing attention heads", unit="comment"
-            ):
-                sample_id = row["sample_id"]
-                if ledger.get(sample_id) is None:
+            if scale_heads or self.attribute_neurons:
+                for row in progress(
+                    training.to_dict("records"),
+                    description=f"Attributing {targets}",
+                    unit="comment",
+                ):
+                    sample_id = row["sample_id"]
+                    if ledger.get(sample_id) is not None:
+                        continue
                     info = self.runner.encode(row)
-                    target = int(source.target_tokens[sample_id])
-                    rows = self.runner.attribute_heads(info, target, top_k=5)
-                    if len(rows) != 5 * len(source.widths):
-                        raise ValueError(
-                            "Expected exactly five heads per layer per training prompt"
+                    record = dict(sample_id=sample_id)
+                    if scale_heads and self.attribute_neurons:
+                        record["rows"], record["neurons"] = self.runner.attribute_heads_and_neurons(
+                            info, top_k=top_k
                         )
-                    ledger.put(sample_id, dict(sample_id=sample_id, rows=rows))
-            table = pd.DataFrame(
-                dict(sample_id=record["sample_id"], **row)
-                for record in ledger.rows()
-                for row in record["rows"]
-            )
+                    elif scale_heads:
+                        target = int(source.target_tokens[sample_id])
+                        record["rows"] = self.runner.attribute_heads(info, target, top_k=top_k)
+                    else:
+                        record["neurons"] = self.runner.attribute_neurons(info, top_k=top_k)
+                    if scale_heads and len(record["rows"]) != expected_rows:
+                        raise ValueError("Expected five heads per layer per training prompt")
+                    if self.attribute_neurons and len(record["neurons"]) != expected_rows:
+                        raise ValueError("Expected five neurons per layer per training prompt")
+                    ledger.put(sample_id, record)
+            if scale_heads:
+                heads, head_metadata = self._save_head_union(ledger, len(training))
+            if self.attribute_neurons:
+                self.neurons = self._save_neuron_union(ledger, len(training))
+        self.store.json(
+            "discovery/masks.json", dict(training_neuron_union=self.neurons, **head_metadata)
+        )
+        self.runner.set_members(heads, self.neurons)
+        hashes = {"head_mask_sha256": fingerprint(heads)} if scale_heads else {}
+        if self.attribute_neurons:
+            hashes["neuron_mask_sha256"] = fingerprint(self.neurons)
+        return hashes
+
+    def _save_head_union(self, ledger, training_count):
+        table = pd.DataFrame(
+            dict(sample_id=record["sample_id"], **row)
+            for record in ledger.rows()
+            for row in record["rows"]
+        )
         frequency = table.groupby(["layer", "head"], as_index=False).size()
         frequency = frequency.sort_values(["layer", "size", "head"], ascending=[True, False, True])
-        frequency["top5_frequency"] = frequency["size"] / len(training)
+        frequency["top5_frequency"] = frequency["size"] / training_count
         cap = self.config.heads_per_layer
         selected = frequency if cap is None else frequency.groupby("layer", sort=False).head(cap)
         members = list(selected[["layer", "head"]].itertuples(index=False, name=None))
         frequency["selected"] = frequency.index.isin(selected.index)
         self.store.parquet("discovery/head_attribution.parquet", table)
         self.store.csv("discovery/head_frequencies.csv", frequency)
-        self.store.json(
-            "discovery/masks.json",
-            dict(
-                training_neuron_union=self.neurons,
-                training_head_union=list(
-                    frequency[["layer", "head"]].itertuples(index=False, name=None)
-                ),
-                selected_heads=members,
-                available_heads_per_layer=self.runner.heads_per_layer,
-                head_union_count_by_layer=frequency.groupby("layer").size().to_dict(),
-                native_argmax_mismatches=table.loc[
-                    table.target_token_id.ne(table.native_top_token_id), "sample_id"
-                ].nunique(),
+        return members, dict(
+            training_head_union=list(
+                frequency[["layer", "head"]].itertuples(index=False, name=None)
             ),
+            selected_heads=members,
+            available_heads_per_layer=self.runner.heads_per_layer,
+            head_union_count_by_layer=frequency.groupby("layer").size().to_dict(),
+            native_argmax_mismatches=table.loc[
+                table.target_token_id.ne(table.native_top_token_id), "sample_id"
+            ].nunique(),
         )
-        self.runner.set_members(members, self.neurons)
-        return fingerprint(members)
+
+    def _save_neuron_union(self, ledger, training_count):
+        table = pd.DataFrame(
+            dict(sample_id=record["sample_id"], **row)
+            for record in ledger.rows()
+            for row in record["neurons"]
+        )
+        frequency = table.groupby(["layer", "channel"], as_index=False).size()
+        frequency["top5_frequency"] = frequency["size"] / training_count
+        self.store.parquet("discovery/neuron_attribution.parquet", table)
+        self.store.csv("discovery/neuron_frequencies.csv", frequency)
+        return tuple(frequency[["layer", "channel"]].itertuples(index=False, name=None))
 
     def _result(self, row, pair, result):
         generation, scores = result["generation"], result["scores"]
@@ -244,14 +317,14 @@ class ActivationScalingExperiment:
         self.store.parquet(f"{split}/cohort.parquet", pd.DataFrame(cohort))
         return cohort, baselines
 
-    def _evaluate(self, split, pairs, used_texts, mask_hash):
+    def _evaluate(self, split, pairs, used_texts, mask_hashes):
         cohort, baseline = self._cohort(split, used_texts)
         excluded_baseline = tuple(pair for pair in pairs if pair != BASELINE)
         with self._ledger(
             f"{split}/edits.sqlite",
             pairs=pairs,
-            head_mask=mask_hash,
             cohort=[row["sample_id"] for row in cohort],
+            **{name.removesuffix("_sha256"): value for name, value in mask_hashes.items()},
         ) as ledger:
             for row in progress(
                 cohort, description=f"EXP6 {split} gain conditions", unit="comment"
@@ -278,13 +351,17 @@ class ActivationScalingExperiment:
                 validation_only and previous["stage"] == "validation_complete"
             ):
                 return self.store.root
-        self.store.json("status.json", dict(stage="head_attribution", complete=False))
-        mask_hash = self.discover_heads()
+        if self.config.scale_heads:
+            stage = "head_and_neuron_attribution" if self.attribute_neurons else "head_attribution"
+        else:
+            stage = "neuron_attribution"
+        self.store.json("status.json", dict(stage=stage, complete=False))
+        mask_hashes = self.discover_masks()
         used_texts = set()
         self.store.json("status.json", dict(stage="validation", complete=False))
-        validation = self._evaluate("validation", self.config.grid, used_texts, mask_hash)
+        validation = self._evaluate("validation", self.config.grid, used_texts, mask_hashes)
         self.store.csv("validation/gain_grid.csv", validation)
-        pair = choose_gains(validation)
+        pair = choose_gains(validation, scale_heads=self.config.scale_heads)
         arms = named_arms(pair)
         # Freeze the pair and the validation digest before any native test inference.
         selection = jsonable(
@@ -293,7 +370,7 @@ class ActivationScalingExperiment:
                 neuron_gain=pair[1],
                 arms=arms,
                 validation_sha256=checksum(self.store.root / "validation/gain_grid.csv"),
-                head_mask_sha256=mask_hash,
+                **mask_hashes,
             )
         )
         path = self.store.root / "selected_gains.json"
@@ -303,7 +380,7 @@ class ActivationScalingExperiment:
         metrics = validation
         if not validation_only:
             self.store.json("status.json", dict(stage="test", complete=False))
-            test = self._evaluate("test", tuple(arms.values()), used_texts, mask_hash)
+            test = self._evaluate("test", tuple(arms.values()), used_texts, mask_hashes)
             metrics = pd.concat([validation, test], ignore_index=True)
         self.store.csv("metrics.csv", final_metrics(metrics, arms))
         self.store.json(
