@@ -8,13 +8,18 @@ from affect_geometry.interventions.neuron_replay import ReplayPatch
 
 
 class NativeReplayRunner(NativeNeuronRunner):
+    generation_options = {}
+
+    def _patch(self, edits, positions):
+        return ReplayPatch(self.adapter, edits, positions)
+
     def evaluate(self, info, gold, edits):
         """Rows may belong to different experiments/strengths, sharing one model forward."""
         if not edits:
             return []
         ids = torch.tensor([info["ids"]], device=self.scorer.device).repeat(len(edits), 1)
         positions = [info["prompt_position"]] * len(edits)
-        with torch.inference_mode(), ReplayPatch(self.adapter, edits, positions) as patch:
+        with torch.inference_mode(), self._patch(edits, positions) as patch:
             outputs = self.model.generate(
                 input_ids=ids,
                 attention_mask=torch.ones_like(ids),
@@ -22,6 +27,7 @@ class NativeReplayRunner(NativeNeuronRunner):
                 num_beams=1,
                 max_new_tokens=self.manifest["max_new_tokens"],
                 pad_token_id=self.tokenizer.pad_token_id,
+                **self.generation_options,
             )
         stops = self.model.generation_config.eos_token_id
         if stops is None:
@@ -50,8 +56,7 @@ class NativeReplayRunner(NativeNeuronRunner):
             labels = [label for _, label in batch]
             with (
                 torch.no_grad(),
-                ReplayPatch(
-                    self.adapter,
+                self._patch(
                     [edits[row] for row, _ in batch],
                     [info["prompt_position"]] * len(batch),
                 ),

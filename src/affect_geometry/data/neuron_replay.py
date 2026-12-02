@@ -14,14 +14,17 @@ from affect_geometry.persistence.correctness_geometry import checksum, fingerpri
 
 DEFAULT_REPO = "kokolamba/exp3-olmo2"
 DEFAULT_FOLDER = "neuron-communities/exp5-olmo2-v3-fidelity"
-INPUT_FILES = (
+DISCOVERY_FILES = (
     "manifest.json",
     "frozen.json",
     "architecture.json",
     "label_paths.json",
-    "test.parquet",
     "discovery.parquet",
     "attribution.parquet",
+)
+INPUT_FILES = (
+    *DISCOVERY_FILES,
+    "test.parquet",
     "donor_pairs.parquet",
     "predictions.parquet",
     "path_scores.parquet",
@@ -30,7 +33,7 @@ INPUT_FILES = (
 )
 
 
-def download_replay_source(cache, repo_id, folder, revision, token):
+def download_replay_source(cache, repo_id, folder, revision, token, *, discovery_only=False):
     """Pin one Hub commit; omit graph tiles, fidelity conditions, and old prediction ledgers."""
     from huggingface_hub import HfApi, snapshot_download
 
@@ -41,8 +44,10 @@ def download_replay_source(cache, repo_id, folder, revision, token):
     if not re.fullmatch(r"[a-fA-F0-9]{40}", sha or ""):
         raise ValueError("The Hub did not resolve an immutable dataset commit")
     destination = Path(cache) / repo_id.replace("/", "--") / sha
-    patterns = [f"{folder}/{name}" for name in (*INPUT_FILES, "checkpoints/run.json")]
-    patterns.append(f"{folder}/donor_activations/*.npz")
+    files = DISCOVERY_FILES if discovery_only else INPUT_FILES
+    patterns = [f"{folder}/{name}" for name in (*files, "checkpoints/run.json")]
+    if not discovery_only:
+        patterns.append(f"{folder}/donor_activations/*.npz")
     snapshot_download(
         repo_id,
         repo_type="dataset",
@@ -64,13 +69,13 @@ def ledger_records(path):
         connection.close()
 
 
-class ReplaySource:
+class ReplayDiscoverySource:
     def __init__(self, root, hub=None):
         self.root = Path(root).resolve()
         checkpoint = self.root / "checkpoints/run.json"
         self.expected = json.loads(checkpoint.read_text())["artifacts"]
         self.hashes = {"checkpoints/run.json": checksum(checkpoint)}
-        for name in INPUT_FILES:
+        for name in DISCOVERY_FILES:
             self.verify(name)
         self.manifest = self.read_json("manifest.json")
         frozen = self.read_json("frozen.json")
@@ -87,15 +92,76 @@ class ReplaySource:
             raise ValueError("Source model revision is not immutable")
         self.widths = {int(k): v for k, v in self.read_json("architecture.json")["widths"].items()}
         self.label_paths = self.read_json("label_paths.json")
-        self.tolerance = float(self.read_json("smoke_profile.json")["score_tolerance"])
-        if not np.isfinite(self.tolerance) or self.tolerance < 0:
-            raise ValueError("Invalid archived score tolerance")
         self.communities = self.frozen["shortlist"]["communities"]
         self.members = {
             c["community_id"]: {tuple(v) for v in c["members"]} for c in self.communities
         }
         if not self.communities or len(self.members) != len(self.communities):
             raise ValueError("Missing or duplicate frozen communities")
+        self.discovery = pd.read_parquet(self.root / "discovery.parquet").set_index("sample_id")
+        if (
+            not self.discovery.index.is_unique
+            or not self.discovery.correct.all()
+            or set(self.discovery.index) & set(self.frozen["test_ids"])
+        ):
+            raise ValueError("Invalid or overlapping frozen discovery population")
+        self._load_neuron_unions()
+        self.provenance = dict(hub=hub, artifacts=self.hashes)
+
+    def _load_neuron_unions(self):
+        """Fix neuron identities from ALL original correct discovery prompts, before test replay."""
+        attrs = pd.read_parquet(self.root / "attribution.parquet")
+        expected = len(self.discovery) * len(self.widths) * 5
+        if (
+            len(attrs) != expected
+            or set(attrs.sample_id) != set(self.discovery.index)
+            or set(attrs.layer) != set(self.widths)
+            or attrs.duplicated(["sample_id", "layer", "channel"]).any()
+            or not attrs.groupby(["sample_id", "layer"]).size().eq(5).all()
+            or not attrs.attribution_target.eq("next_token").all()
+            or not attrs.channel.ge(0).all()
+            or not attrs.channel.lt(attrs.layer.map(self.widths)).all()
+        ):
+            raise ValueError(
+                "Discovery attribution is not complete top-five-per-layer training data"
+            )
+        training = {tuple(map(int, v)) for v in attrs[["layer", "channel"]].to_numpy()}
+        community = set().union(*self.members.values())
+        if not community <= training:
+            raise ValueError("A selected community neuron is absent from training attribution")
+        self.neuron_sets = dict(community=tuple(sorted(community)), top5=tuple(sorted(training)))
+        self.target_tokens = (
+            attrs.groupby("sample_id").target_token_id.first().to_dict()
+            if "target_token_id" in attrs
+            else {}
+        )
+
+    def verify(self, relative):
+        relative_path = PurePosixPath(relative)
+        if relative_path.is_absolute() or ".." in relative_path.parts:
+            raise ValueError("Archive path traversal")
+        path = self.root / relative
+        if not path.resolve().is_relative_to(self.root) or path.is_symlink():
+            raise ValueError("Source artifact escapes the archive")
+        digest = checksum(path)
+        if self.expected.get(relative) != digest:
+            raise ValueError(f"Source artifact checksum mismatch: {relative}")
+        self.hashes[relative] = digest
+        return path
+
+    def read_json(self, relative):
+        return json.loads((self.root / relative).read_text())
+
+
+class ReplaySource(ReplayDiscoverySource):
+    def __init__(self, root, hub=None):
+        super().__init__(root, hub)
+        for name in INPUT_FILES:
+            if name not in self.hashes:
+                self.verify(name)
+        self.tolerance = float(self.read_json("smoke_profile.json")["score_tolerance"])
+        if not np.isfinite(self.tolerance) or self.tolerance < 0:
+            raise ValueError("Invalid archived score tolerance")
         self.test = pd.read_parquet(self.root / "test.parquet").sort_values("sample_id")
         expected_n = 2 * self.config["test_per_outcome"]
         if (
@@ -104,14 +170,6 @@ class ReplaySource:
             or set(self.test.sample_id) != set(self.frozen["test_ids"])
         ):
             raise ValueError("Test cohort differs from the frozen IDs/count")
-        self.discovery = pd.read_parquet(self.root / "discovery.parquet").set_index("sample_id")
-        if (
-            not self.discovery.index.is_unique
-            or not self.discovery.correct.all()
-            or set(self.discovery.index) & set(self.test.sample_id)
-        ):
-            raise ValueError("Invalid or overlapping frozen donor population")
-        self._load_neuron_unions()
         pairs = pd.read_parquet(self.root / "donor_pairs.parquet")
         if pairs.duplicated(["sample_id", "community_id"]).any():
             raise ValueError("Duplicate saved donor pair")
@@ -137,49 +195,8 @@ class ReplaySource:
             donor = self.donors[key]
             if not self.members[cid] <= donor["coordinates"].keys():
                 raise ValueError(f"Donor cache lacks frozen community coordinates: {cid}")
-            gold = golds[sid]
-            if self.discovery.loc[key[0], "emotion"] != gold:
+            if self.discovery.loc[key[0], "emotion"] != golds[sid]:
                 raise ValueError("Saved same-label donor does not match recipient gold")
-        self.provenance = dict(hub=hub, artifacts=self.hashes)
-
-    def _load_neuron_unions(self):
-        """Fix neuron identities from ALL original correct discovery prompts, before test replay."""
-        attrs = pd.read_parquet(self.root / "attribution.parquet")
-        expected = len(self.discovery) * len(self.widths) * 5
-        if (
-            len(attrs) != expected
-            or set(attrs.sample_id) != set(self.discovery.index)
-            or set(attrs.layer) != set(self.widths)
-            or attrs.duplicated(["sample_id", "layer", "channel"]).any()
-            or not attrs.groupby(["sample_id", "layer"]).size().eq(5).all()
-            or not attrs.attribution_target.eq("next_token").all()
-            or not attrs.channel.ge(0).all()
-            or not attrs.channel.lt(attrs.layer.map(self.widths)).all()
-        ):
-            raise ValueError(
-                "Discovery attribution is not complete top-five-per-layer training data"
-            )
-        training = {tuple(map(int, v)) for v in attrs[["layer", "channel"]].to_numpy()}
-        community = set().union(*self.members.values())
-        if not community <= training:
-            raise ValueError("A selected community neuron is absent from training attribution")
-        self.neuron_sets = dict(community=tuple(sorted(community)), top5=tuple(sorted(training)))
-
-    def verify(self, relative):
-        relative_path = PurePosixPath(relative)
-        if relative_path.is_absolute() or ".." in relative_path.parts:
-            raise ValueError("Archive path traversal")
-        path = self.root / relative
-        if not path.resolve().is_relative_to(self.root) or path.is_symlink():
-            raise ValueError("Source artifact escapes the archive")
-        digest = checksum(path)
-        if self.expected.get(relative) != digest:
-            raise ValueError(f"Source artifact checksum mismatch: {relative}")
-        self.hashes[relative] = digest
-        return path
-
-    def read_json(self, relative):
-        return json.loads((self.root / relative).read_text())
 
     def _load_predictions(self):
         predictions = pd.read_parquet(self.root / "predictions.parquet")

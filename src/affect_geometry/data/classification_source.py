@@ -23,6 +23,10 @@ def read_classification(root, model_id, allow_partial=False):
         if manifest[key] in ("main", "default", None, ""):
             raise ValueError(f"Unpinned {key}")
     paths = [root / "dataset" / f"{split}.parquet" for split in EXPECTED]
+    if not all(p.is_file() for p in paths):
+        shards = [sorted((root / "data").glob(f"{split}-*.parquet")) for split in EXPECTED]
+        if all(shards):
+            paths = [path for split_paths in shards for path in split_paths]
     rows = pd.concat([pd.read_parquet(p) for p in paths], ignore_index=True)
     required = {
         "sample_id",
