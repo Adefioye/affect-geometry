@@ -47,9 +47,15 @@ class NativeNeuronRunner:
         )
 
     def encode(self, row, menu=None):
-        if menu is None and getattr(self.config, "use_archived_prompts", False):
+        if getattr(self.config, "use_archived_prompts", False):
             # Apertus's chat template inserts the date at render time.
             rendered, order = row["rendered_prompt"], list(row["label_order"])
+            if menu is not None:
+                payload, _ = prompt(row, label_order=order)
+                replacement, order = prompt(row, label_order=menu)
+                if rendered.count(payload) != 1:
+                    raise ValueError("Expected one EXP2 payload in the archived chat prompt")
+                rendered = rendered.replace(payload, replacement, 1)
         else:
             payload, order = prompt(row, self.manifest["seed"], label_order=menu)
             rendered = (

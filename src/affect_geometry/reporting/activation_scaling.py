@@ -3,15 +3,15 @@
 import pandas as pd
 
 
-def summarize(records, baseline, split):
+def summarize(records, baseline, split, condition=("head_gain", "neuron_gain")):
     frame = pd.DataFrame(
         {key: value for key, value in record.items() if key != "scores"} for record in records
     )
     reference = baseline.set_index("sample_id")
     rows = []
-    for (head_gain, neuron_gain), group in frame.groupby(["head_gain", "neuron_gain"]):
+    for keys, group in frame.groupby(list(condition)):
         if group.sample_id.duplicated().any() or set(group.sample_id) != set(reference.index):
-            raise ValueError("EXP6 condition is missing or repeating cohort members")
+            raise ValueError("Condition is missing or repeating cohort members")
         before = reference.loc[group.sample_id]
         strict = group.correct.to_numpy(bool)
         membership = group.membership_correct.to_numpy(bool)
@@ -20,8 +20,7 @@ def summarize(records, baseline, split):
         rows.append(
             dict(
                 split=split,
-                head_gain=head_gain,
-                neuron_gain=neuron_gain,
+                **dict(zip(condition, keys, strict=True)),
                 n=len(group),
                 strict_accuracy=float(strict.mean()),
                 membership_top1_accuracy=float(membership.mean()),

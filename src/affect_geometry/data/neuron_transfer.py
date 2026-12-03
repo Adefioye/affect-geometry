@@ -126,27 +126,36 @@ class DonorRetriever:
         self._cached_recipient = None
         self._rankings = {}
 
+    def lexical_scores(self, text):
+        if self.matrix is None:
+            return np.zeros(len(self.bank))
+        return (self.matrix @ self.vectorizer.transform([text]).T).toarray().ravel()
+
+    def eligible_indices(self, recipient, label):
+        recipient_grams = grams(recipient["text"])
+        eligible, excluded = [], []
+        for i in self.bank.index[self.bank.emotion.eq(label)]:
+            donor_id = self.bank.at[i, "sample_id"]
+            union = recipient_grams | self.gram_sets[i]
+            similarity = len(recipient_grams & self.gram_sets[i]) / max(1, len(union))
+            if donor_id == recipient["sample_id"] or similarity >= self.threshold:
+                excluded.append(dict(donor_id=donor_id, reason="self_or_near_duplicate"))
+                continue
+            eligible.append(i)
+        return eligible, excluded
+
     def ranked(self, recipient, label):
         identity = (recipient["sample_id"], digest(recipient["text"]))
         if identity != self._cached_recipient:
             self._cached_recipient, self._rankings = identity, {}
         if label in self._rankings:
             return self._rankings[label]
-        similarities = np.zeros(len(self.bank))
-        if self.matrix is not None:
-            similarities = self.matrix @ self.vectorizer.transform([recipient["text"]]).T
-            similarities = similarities.toarray().ravel()
-        recipient_grams = grams(recipient["text"])
-        eligible, excluded = [], []
-        for i, donor in enumerate(self.bank.to_dict("records")):
-            if donor["emotion"] != label:
-                continue
-            union = recipient_grams | self.gram_sets[i]
-            similarity = len(recipient_grams & self.gram_sets[i]) / max(1, len(union))
-            if donor["sample_id"] == recipient["sample_id"] or similarity >= self.threshold:
-                excluded.append(dict(donor_id=donor["sample_id"], reason="self_or_near_duplicate"))
-                continue
-            eligible.append(dict(donor=donor, similarity=float(similarities[i])))
-        eligible.sort(key=lambda r: (-r["similarity"], r["donor"]["sample_id"]))
+        similarities = self.lexical_scores(recipient["text"])
+        indices, excluded = self.eligible_indices(recipient, label)
+        indices.sort(key=lambda i: -similarities[i])  # The bank is sorted by sample ID.
+        eligible = [
+            dict(donor=self.bank.loc[i].to_dict(), similarity=float(similarities[i]))
+            for i in indices
+        ]
         self._rankings[label] = (eligible, excluded)
         return eligible, excluded
