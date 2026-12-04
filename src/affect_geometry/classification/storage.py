@@ -69,6 +69,11 @@ def snapshot(root, rows, *, splits=EXPECTED):
         "compat_predicted_emotion": pa.string(),
         "predicted_label_id": pa.int64(),
         "generated_token_ids": pa.list_(pa.int64()),
+        "membership_top1_correct": pa.bool_(),
+        "membership_top1_prediction": pa.string(),
+        "membership_log_scores": pa.list_(pa.float64()),
+        "membership_label_scores": pa.list_(pa.float64()),
+        "membership_stop_scores": pa.list_(pa.float64()),
     }
     for key, dtype in types.items():
         if key in table.column_names:

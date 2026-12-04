@@ -149,3 +149,98 @@ are still local. Upload requires a write token for the existing public dataset.
 The local `repeat-comparison/` directory holds accuracy by pass, all three strict and relaxed
 correctness flags per sample, and counts for 0 through 3 correct answers. These counts use
 the three new passes. The published batch-size-32 run supplies the reference test records.
+
+## Full EXP2 reproduction with membership top-1
+
+```sh
+python script/run_classification_membership.py --plan
+python script/run_classification_membership.py
+```
+
+The launcher reuses the original classification generator for **Gemma 2, OLMo 2, and Apertus**,
+one model at a time. Each model regenerates all **45,446** original single-label comments:
+36,308 train, 4,548 validation, and 4,590 test. This is one full reproduction per model,
+separate from the three test-only repeats above. Generation uses the archived **batch size 32**,
+original cross-split batch order, greedy ten-token decoding, seed, dtype, model and dataset revisions.
+
+| Model | Published reference | Pinned dataset commit |
+| --- | --- | --- |
+| Gemma 2 | [kokolamba/exp2-goemotions-single-label-gemma2](https://huggingface.co/datasets/kokolamba/exp2-goemotions-single-label-gemma2) | `cbe0b8e3dd8df548fac272246f70a291a2c74e1a` |
+| OLMo 2 | [kokolamba/exp2-goemotions-single-label-olmo2](https://huggingface.co/datasets/kokolamba/exp2-goemotions-single-label-olmo2) | `04c26868cb2b16ab127d9182e8d06264e13dd698` |
+| Apertus | [kokolamba/exp2-goemotions-single-label-apertus](https://huggingface.co/datasets/kokolamba/exp2-goemotions-single-label-apertus) | `d61972e561c168e9be9fb55b29208999acf2c00f` |
+
+The pinned reference Parquets supply the exact rendered prompts, including the historical date
+inserted by Apertus's native template. Fresh generation re-tokenizes those prompts and checks their
+hashes and input lengths. It never substitutes archived answers for fresh generations. Resume keeps
+the original batch companions, including companions whose results were already committed.
+
+Membership scoring follows generation in a separate resumable stage. For each prompt it scores
+all 28 canonical continuations (`" " + emotion + native_stop`) by their **summed token log
+probability**, including multi-token labels and the native stop token. The label with the highest
+complete-path score wins; ties follow the canonical emotion order. There is no length normalization
+or restriction on generation. All 28 label and stop scores are retained as ordered vectors;
+`membership_paths.json` defines their labels, token IDs, prefix, and chosen native stop.
+
+Membership candidate sequences use batches of 32 by default (`--score-batch-size` overrides only
+this scoring stage). Adding the metric does not modify generated responses or either parser.
+Scoring failures remain missing and have explicit coverage rather than counting as wrong labels.
+
+```sh
+# Run or resume one model.
+python script/run_classification_membership.py --model olmo2
+
+# Validate existing reference snapshots without network access or model loading.
+python script/run_classification_membership.py --plan --offline
+```
+
+Use `HF_TOKEN` through the project's `.env` or environment. The launcher requires the package
+versions saved in each archived manifest (printed by `--plan`); `--allow-version-drift` explicitly
+permits a different environment when needed. A new run directory is required after changing
+settings or code. Exact numerical reproducibility must be evaluated on the target GPU.
+
+Fresh outputs go to `outputs/exp2_classification_membership/<model>/membership-top1-v1/`:
+
+- `dataset/{train,validation,test}.parquet`: fresh strict/relaxed outcomes and membership scores.
+- `analyses/summary.csv`: strict, relaxed (`compat_correct_pct`), and membership top-1 accuracy
+  by split and emotion, with completed denominators and membership coverage.
+- `comparison/accuracy_comparison.csv`: archived versus fresh strict/relaxed accuracies,
+  percentage-point differences, exact count equality, and changed sample outcomes.
+- `comparison/sample_comparison.csv`: paired strict/relaxed outcomes and response/token/batch changes.
+- `comparison/status.json`: completion and overall equality checks.
+- `checkpoints/` and `membership/checkpoints/`: independent generation and membership resume ledgers.
+- `manifest.json` and `membership_paths.json`: source commits/checksums, settings, versions, and paths.
+
+The comparison checks both totals and individual outcomes: equal accuracies can hide different
+correct samples. Incomplete comparisons show their completed denominators and do not claim full
+equality. Reference snapshots and the existing Hub datasets are unchanged; **this launcher only
+saves locally and does not upload**.
+
+## Upload the completed membership runs
+
+```sh
+python script/upload_classification_membership.py --dry-run
+python script/upload_classification_membership.py
+```
+
+The uploader reads `outputs/exp2_classification_membership/<model>/membership-top1-v1/` for
+all three models. Select one with `--model gemma2`, `--model olmo2`, or `--model apertus`.
+`--output-root` and `--run-id` match the evaluation launcher's options. Authentication uses
+`HF_TOKEN` from the environment or `.env`, or the existing Hugging Face login.
+
+| Model | New folder in its existing dataset repository |
+| --- | --- |
+| Gemma 2 | [exp2-goemotions-single-label-gemma2/runs/membership-top1-v1/](https://huggingface.co/datasets/kokolamba/exp2-goemotions-single-label-gemma2/tree/main/runs/membership-top1-v1) |
+| OLMo 2 | [exp2-goemotions-single-label-olmo2/runs/membership-top1-v1/](https://huggingface.co/datasets/kokolamba/exp2-goemotions-single-label-olmo2/tree/main/runs/membership-top1-v1) |
+| Apertus | [exp2-goemotions-single-label-apertus/runs/membership-top1-v1/](https://huggingface.co/datasets/kokolamba/exp2-goemotions-single-label-apertus/tree/main/runs/membership-top1-v1) |
+
+Inside each folder: `dataset/` (train/validation/test Parquets), `analyses/`, `comparison/`,
+`plot_data/`, `plots/`, `manifest.json`, `membership_paths.json`, and `upload_manifest.json`
+with artifact checksums. Runtime SQLite checkpoints stay local.
+
+The uploader validates all selected models before publishing any: complete generation and
+membership predictions, all 28 finite path scores, correct model/source identities, and metrics
+matching the Parquets. Strict/relaxed accuracy differences are valid results and remain in the
+uploaded comparisons. Each model uses one commit under its new folder. Existing root datasets,
+cards, and other runs are preserved. Repeating an identical upload verifies the existing files;
+a different release at the same folder is rejected. Uploaded files are checksum-verified at the
+published commit, and `hf_publication.json` records the verified revision locally.

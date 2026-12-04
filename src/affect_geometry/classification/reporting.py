@@ -16,6 +16,8 @@ def summarize(rows, split, emotion):
     correct = sum(r["correct"] for r in completed)
     valid = sum(r["valid_label"] for r in completed)
     compat = sum(r["compat_correct"] for r in completed)
+    membership = [r for r in rows if r.get("membership_status") == "completed"]
+    membership_correct = sum(r["membership_top1_correct"] for r in membership)
     # Wilson interval for a binomial proportion (descriptive, not a paired-model interval).
     if n:
         z = 1.959963984540054
@@ -41,6 +43,10 @@ def summarize(rows, split, emotion):
         valid_only_accuracy_pct=rate(correct, valid),
         compat_correct_pct=rate(compat, n),
         n_compat_correct=compat,
+        n_membership_completed=len(membership),
+        n_membership_correct=membership_correct,
+        membership_top1_accuracy_pct=rate(membership_correct, len(membership)),
+        membership_coverage_pct=rate(len(membership), len(rows)),
         n_strict_invalid_compat_correct=sum(
             not r["valid_label"] and r["compat_correct"] for r in completed
         ),
@@ -120,6 +126,9 @@ def report(root, rows, model_id, run_id, *, split=None):
                     "predicted_emotion",
                     "raw_response",
                     "text",
+                    "membership_status",
+                    "membership_top1_prediction",
+                    "membership_top1_correct",
                 ]
             }
             for r in rows

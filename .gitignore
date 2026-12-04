@@ -6,6 +6,10 @@ __pycache__/
 outputs/
 miniconda.sh
 
+# Local experiment downloads and operational logs
+/olmo-2/
+/logs/
+
 # Results and analysis folder
 results/
 

@@ -23,7 +23,7 @@ def classify(rows, generator, root, manifest, retries=2):
 
         split = manifest.get("split")
         # A scoped repeat keeps the original batch context when resuming inside a batch.
-        batch_rows = rows if split else pending
+        batch_rows = rows if split or manifest.get("preserve_batch_context") else pending
         pending_ids = {row["sample_id"] for row in pending}
 
         def predictions():

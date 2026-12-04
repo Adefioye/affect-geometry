@@ -13,6 +13,7 @@ class Generator:
         device="auto",
         max_new_tokens=10,
         token=None,
+        use_saved_prompts=False,
     ):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -35,6 +36,7 @@ class Generator:
             self.tokenizer.pad_token = self.tokenizer.eos_token
         self.model.eval()
         self.chat, self.limit = chat, max_new_tokens
+        self.use_saved_prompts = use_saved_prompts
         if chat and not self.tokenizer.chat_template:
             raise ValueError("Native chat template is missing")
         self.template = self.tokenizer.chat_template if chat else None
@@ -46,19 +48,34 @@ class Generator:
         import torch
 
         prompts = [prompt(row, seed) for row in rows]
-        rendered = [
-            self.tokenizer.apply_chat_template(
-                [{"role": "user", "content": payload}], tokenize=False, add_generation_prompt=True
-            )
-            if self.chat
-            else payload
-            for payload, _ in prompts
-        ]
+        if getattr(self, "use_saved_prompts", False):
+            rendered = [row["reference_rendered_prompt"] for row in rows]
+            if any(
+                digest(text) != row["reference_prompt_hash"]
+                for text, row in zip(rendered, rows, strict=True)
+            ):
+                raise ValueError("Saved reference prompt hash mismatch")
+            prompts = [(None, row["reference_label_order"]) for row in rows]
+        else:
+            rendered = [
+                self.tokenizer.apply_chat_template(
+                    [{"role": "user", "content": payload}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                if self.chat
+                else payload
+                for payload, _ in prompts
+            ]
         inputs = self.tokenizer(
             rendered, return_tensors="pt", padding=True, add_special_tokens=not self.chat
         )
         width = inputs["input_ids"].shape[1]
         lengths = inputs["attention_mask"].sum(dim=1).tolist()
+        if getattr(self, "use_saved_prompts", False) and lengths != [
+            row["reference_input_token_count"] for row in rows
+        ]:
+            raise ValueError("Saved prompt tokenization differs from the original run")
         context = getattr(self.model.config, "max_position_embeddings", None)
         if context and width + self.limit > context:
             raise ValueError("Input exceeds context; truncation is prohibited")
