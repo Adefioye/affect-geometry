@@ -17,7 +17,6 @@ from affect_geometry.logging import progress
 REQUIRED = (
     "manifest.json",
     "membership_paths.json",
-    *(f"dataset/{split}.parquet" for split in EXPECTED),
     *(
         f"analyses/{name}.csv"
         for name in (
@@ -54,27 +53,53 @@ def _csv_rows(path):
         return list(csv.DictReader(stream))
 
 
-def prepare_membership_upload(root, model):
+def _validate_report_split(root, files, split, ids):
+    allowed = {split, "all"}
+    for path in files:
+        if path.suffix != ".csv":
+            continue
+        for row in _csv_rows(path):
+            if (
+                row.get("split", split) not in allowed
+                or row.get("source_split", split) != split
+                or ("sample_id" in row and row["sample_id"] not in ids)
+            ):
+                raise ValueError(f"Report contains rows outside the {split} split: {path}")
+    indexes = json.loads((root / "analyses/sample_indexes.json").read_text())
+    if any(index["split"] != split or not ids.issuperset(index["sample_ids"]) for index in indexes):
+        raise ValueError(f"Sample indexes contain rows outside the {split} split")
+
+
+def prepare_membership_upload(root, model, *, expected_split=None):
     """Validate locally without model loading or network access; allow genuine accuracy changes."""
     import pyarrow.parquet as pq
 
     root = Path(root).resolve()
-    for name in REQUIRED:
-        if not (root / name).is_file():
-            raise ValueError(f"Missing run artifact: {root / name}")
     manifest = json.loads((root / "manifest.json").read_text())
+    run_split = manifest.get("split") or "all"
     repo = f"kokolamba/exp2-goemotions-single-label-{model}"
     if (
         manifest.get("experiment") != "exp2_membership_reproduction_v1"
         or manifest["model_id"] != MODELS[model][0]
         or manifest["run_id"] != root.name
         or manifest.get("pilot_limit")
-        or manifest.get("split")
         or manifest.get("membership_top1") is not True
         or manifest["reference"]["repo_id"] != repo
         or manifest["reference"]["revision"] != BASELINES[model]
     ):
         raise ValueError("Model, run, or reference does not match the EXP2 membership destination")
+    if run_split not in ("all", *EXPECTED) or (
+        expected_split is not None and run_split != expected_split
+    ):
+        raise ValueError(
+            f"Unexpected split in run manifest: {run_split!r} (expected {expected_split!r})"
+        )
+    splits = dict(EXPECTED) if run_split == "all" else {run_split: EXPECTED[run_split]}
+    parquet_files = {split: root / "dataset" / f"{split}.parquet" for split in splits}
+    selected = {*(root / name for name in REQUIRED), *parquet_files.values()}
+    for path in sorted(selected):
+        if not path.is_file():
+            raise ValueError(f"Missing run artifact: {path}")
     paths = json.loads((root / "membership_paths.json").read_text())
     if (
         paths.get("labels") != EMOTIONS
@@ -86,9 +111,9 @@ def prepare_membership_upload(root, model):
         if len(path) < 2 or path[-1] != paths["stop_id"]:
             raise ValueError("Invalid canonical label-plus-stop path")
     ids, order, counts = set(), [], {}
-    for split, expected in EXPECTED.items():
+    for split_index, (split, expected) in enumerate(splits.items()):
         n = strict = relaxed = member = 0
-        for batch in pq.ParquetFile(root / "dataset" / f"{split}.parquet").iter_batches(1024):
+        for batch in pq.ParquetFile(parquet_files[split]).iter_batches(1024):
             for row in batch.to_pylist():
                 if (
                     row["source_split"] != split
@@ -129,7 +154,7 @@ def prepare_membership_upload(root, model):
                 ):
                     raise ValueError("Membership outcomes do not match complete-path scores")
                 ids.add(row["sample_id"])
-                order.append((list(EXPECTED).index(split), row["source_row"], row["sample_id"]))
+                order.append((split_index, row["source_row"], row["sample_id"]))
                 n += 1
                 strict += row["correct"]
                 relaxed += row["compat_correct"]
@@ -177,18 +202,19 @@ def prepare_membership_upload(root, model):
         or status.get("membership_completed") != counts["all"]["n"]
     ):
         raise ValueError("Run completion status is incomplete")
-    selected = {root / name for name in REQUIRED}
     for directory in ("analyses", "comparison", "plot_data", "plots"):
         selected.update(p for p in (root / directory).rglob("*") if p.is_file())
     if any(p.is_symlink() or not p.resolve().is_relative_to(root) for p in selected):
         raise ValueError("An upload artifact escapes its run directory")
     files = tuple(sorted(selected))
+    if run_split != "all":
+        _validate_report_split(root, files, run_split, ids)
     index = dict(
         model=model,
         model_id=manifest["model_id"],
         run_id=manifest["run_id"],
         reference=manifest["reference"],
-        split_counts=dict(EXPECTED),
+        split_counts=splits,
         files_sha256={p.relative_to(root).as_posix(): file_hash(p) for p in files},
     )
     return MembershipUpload(root, model, repo, f"runs/{manifest['run_id']}", files, index)

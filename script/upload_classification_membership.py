@@ -4,6 +4,7 @@ import argparse
 import re
 from pathlib import Path
 
+from affect_geometry.classification.data import EXPECTED
 from affect_geometry.classification.environment import PROJECT_ROOT, load_hf_token
 from affect_geometry.classification.reference import BASELINES
 from affect_geometry.logging import configure_file_logging, get_logger
@@ -20,9 +21,18 @@ def main(argv=None):
     parser.add_argument(
         "--output-root", type=Path, default=PROJECT_ROOT / "outputs/exp2_classification_membership"
     )
-    parser.add_argument("--run-id", default="membership-top1-v1")
+    parser.add_argument(
+        "--split",
+        choices=("all", *EXPECTED),
+        help="Default: test, or use the selected run's manifest when --run-id is supplied",
+    )
+    parser.add_argument("--run-id", help="Default: membership-top1-test-v1 for the test split")
     parser.add_argument("--dry-run", action="store_true", help="Validate locally; no Hub requests")
     args = parser.parse_args(argv)
+    if args.run_id is None:
+        args.split = args.split or "test"
+        suffix = "" if args.split == "all" else f"-{args.split}"
+        args.run_id = f"membership-top1{suffix}-v1"
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", args.run_id):
         parser.error("Use a lowercase filesystem-safe run ID")
     configure_file_logging(
@@ -33,7 +43,9 @@ def main(argv=None):
     try:
         # Validate ALL selected models before publishing any of them.
         plans = [
-            prepare_membership_upload(args.output_root / model / args.run_id, model)
+            prepare_membership_upload(
+                args.output_root / model / args.run_id, model, expected_split=args.split
+            )
             for model in dict.fromkeys(args.model or BASELINES)
         ]
         for plan in plans:

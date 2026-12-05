@@ -231,20 +231,23 @@ python script/upload_classification_membership.py --dry-run
 python script/upload_classification_membership.py
 ```
 
-The uploader reads `outputs/exp2_classification_membership/<model>/membership-top1-v1/` for
-all three models. Select one with `--model gemma2`, `--model olmo2`, or `--model apertus`.
-`--output-root` and `--run-id` match the evaluation launcher's options. Authentication uses
-`HF_TOKEN` from the environment or `.env`, or the existing Hugging Face login.
+The uploader defaults to the completed test-only run at
+`outputs/exp2_classification_membership/<model>/membership-top1-test-v1/` for all three models.
+Select one with `--model gemma2`, `--model olmo2`, or `--model apertus`. Use `--split all` for
+the full run at `membership-top1-v1`. `--output-root` and `--run-id` match the evaluation
+launcher's options. Authentication uses `HF_TOKEN` from the environment or `.env`, or the
+existing Hugging Face login.
 
 | Model | New folder in its existing dataset repository |
 | --- | --- |
-| Gemma 2 | [exp2-goemotions-single-label-gemma2/runs/membership-top1-v1/](https://huggingface.co/datasets/kokolamba/exp2-goemotions-single-label-gemma2/tree/main/runs/membership-top1-v1) |
-| OLMo 2 | [exp2-goemotions-single-label-olmo2/runs/membership-top1-v1/](https://huggingface.co/datasets/kokolamba/exp2-goemotions-single-label-olmo2/tree/main/runs/membership-top1-v1) |
-| Apertus | [exp2-goemotions-single-label-apertus/runs/membership-top1-v1/](https://huggingface.co/datasets/kokolamba/exp2-goemotions-single-label-apertus/tree/main/runs/membership-top1-v1) |
+| Gemma 2 | [exp2-goemotions-single-label-gemma2/runs/membership-top1-test-v1/](https://huggingface.co/datasets/kokolamba/exp2-goemotions-single-label-gemma2/tree/main/runs/membership-top1-test-v1) |
+| OLMo 2 | [exp2-goemotions-single-label-olmo2/runs/membership-top1-test-v1/](https://huggingface.co/datasets/kokolamba/exp2-goemotions-single-label-olmo2/tree/main/runs/membership-top1-test-v1) |
+| Apertus | [exp2-goemotions-single-label-apertus/runs/membership-top1-test-v1/](https://huggingface.co/datasets/kokolamba/exp2-goemotions-single-label-apertus/tree/main/runs/membership-top1-test-v1) |
 
-Inside each folder: `dataset/` (train/validation/test Parquets), `analyses/`, `comparison/`,
-`plot_data/`, `plots/`, `manifest.json`, `membership_paths.json`, and `upload_manifest.json`
-with artifact checksums. Runtime SQLite checkpoints stay local.
+Each test-only folder contains `dataset/test.parquet`, `analyses/`, `comparison/`, `plot_data/`,
+`plots/`, `manifest.json`, `membership_paths.json`, and `upload_manifest.json` with artifact
+checksums. The `all` aggregate in these reports covers the test examples. Runtime SQLite
+checkpoints stay local.
 
 The uploader validates all selected models before publishing any: complete generation and
 membership predictions, all 28 finite path scores, correct model/source identities, and metrics

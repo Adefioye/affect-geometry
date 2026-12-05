@@ -13,7 +13,7 @@ from test_classification_membership import FakeGenerator, FakeScorer
 from test_classification_membership import reference as reference
 
 from affect_geometry.classification.protocol import EMOTIONS
-from affect_geometry.classification.reference import BASELINES
+from affect_geometry.classification.reference import BASELINES, ClassificationReference
 from affect_geometry.classification.reproduction import reproduce
 from affect_geometry.persistence.classification_membership import (
     preflight_membership_upload,
@@ -23,7 +23,7 @@ from affect_geometry.persistence.classification_membership import (
 
 
 @pytest.fixture
-def completed(reference, tmp_path):
+def completed(reference, tmp_path, request):
     class Scorer(FakeScorer):
         def metadata(self):
             return dict(
@@ -42,7 +42,11 @@ def completed(reference, tmp_path):
                 ]
             return results
 
-    root = tmp_path / "outputs/apertus/membership-top1-v1"
+    split = getattr(request, "param", None)
+    if split:
+        reference = ClassificationReference(reference.root, reference.model, split=split)
+    suffix = f"-{split}" if split else ""
+    root = tmp_path / "outputs" / reference.model / f"membership-top1{suffix}-v1"
     reproduce(reference, root, generator_factory=FakeGenerator, scorer_factory=Scorer)
     return root, reference
 
@@ -72,8 +76,9 @@ class Hub:
     def create_commit(self, **kwargs):
         assert kwargs["parent_commit"] == self.sha
         self.commits.append(kwargs)
+        suffix = f"-{self.reference.split}" if self.reference.split else ""
         for op in kwargs["operations"]:
-            assert op.path_in_repo.startswith("runs/membership-top1-v1/")
+            assert op.path_in_repo.startswith(f"runs/membership-top1{suffix}-v1/")
             path = self.directory / op.path_in_repo
             path.parent.mkdir(parents=True, exist_ok=True)
             if isinstance(op.path_or_fileobj, (str, Path)):
@@ -87,10 +92,15 @@ class Hub:
         return SimpleNamespace(oid=self.sha)
 
 
+@pytest.mark.parametrize("completed", [None, "test"], indirect=True, ids=["all", "test"])
 def test_complete_run_uploads_only_under_new_folder_and_is_idempotent(completed, tmp_path):
     root, reference = completed
     plan = prepare_membership_upload(root, "apertus")
-    assert plan.folder == "runs/membership-top1-v1"
+    assert plan.folder == f"runs/{root.name}"
+    assert plan.index["split_counts"] == reference.splits
+    assert {p.name for p in plan.files if p.parent == root / "dataset"} == {
+        f"{split}.parquet" for split in reference.splits
+    }
     assert not any("checkpoints" in str(p.relative_to(root)) for p in plan.files)
     hub = Hub(tmp_path / "hub", reference)
     remote = preflight_membership_upload(plan, hub, hub.download)
@@ -110,6 +120,8 @@ def test_partial_membership_and_wrong_model_are_rejected(completed):
     root, _ = completed
     with pytest.raises(ValueError, match="destination"):
         prepare_membership_upload(root, "olmo2")
+    with pytest.raises(ValueError, match="Unexpected split"):
+        prepare_membership_upload(root, "apertus", expected_split="test")
     path = root / "dataset/train.parquet"
     records = pq.read_table(path).to_pylist()
     records[0]["membership_status"] = "error"
@@ -158,7 +170,17 @@ def test_stale_summary_is_rejected(completed):
         prepare_membership_upload(root, "apertus")
 
 
-def test_dry_run_makes_no_hub_requests(completed, monkeypatch, capsys):
+@pytest.mark.parametrize("completed", ["test"], indirect=True)
+def test_test_split_rejects_out_of_scope_reports(completed):
+    root, _ = completed
+    path = root / "plot_data/summary.csv"
+    path.write_text(path.read_text().replace(",test,", ",train,", 1))
+    with pytest.raises(ValueError, match="outside the test split"):
+        prepare_membership_upload(root, "apertus", expected_split="test")
+
+
+@pytest.mark.parametrize("completed", ["test"], indirect=True)
+def test_dry_run_defaults_to_test_and_makes_no_hub_requests(completed, monkeypatch, capsys):
     import huggingface_hub
 
     root, _ = completed
@@ -175,5 +197,5 @@ def test_dry_run_makes_no_hub_requests(completed, monkeypatch, capsys):
     monkeypatch.setattr(huggingface_hub, "HfApi", no_network)
     cli.main(["--model", "apertus", "--output-root", str(root.parents[1]), "--dry-run"])
     text = capsys.readouterr().out
-    assert "runs/membership-top1-v1" in text and "no Hugging Face requests" in text
+    assert "runs/membership-top1-test-v1" in text and "no Hugging Face requests" in text
     assert not (root / "hf_publication.json").exists()
