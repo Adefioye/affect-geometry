@@ -5,6 +5,7 @@ from math import isfinite
 
 from affect_geometry.logging import get_logger, progress
 
+from .data import EXPECTED
 from .protocol import EMOTIONS, digest, parse_strict
 from .storage import Ledger, snapshot
 
@@ -221,6 +222,7 @@ def add_membership(rows, scorer, root, manifest, retries=2):
             ):
                 merged[key] = saved.get(key) if saved["status"] == "completed" else None
             joined.append(merged)
-        snapshot(root, joined)
+        split = manifest.get("split")
+        snapshot(root, joined, splits=(split,) if split else EXPECTED)
         ledger.close()
     return joined

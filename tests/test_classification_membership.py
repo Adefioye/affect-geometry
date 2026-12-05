@@ -323,6 +323,39 @@ def test_equal_accuracy_can_hide_changed_sample_outcomes(reference, tmp_path):
     assert strict["same_accuracy"] and strict["changed_sample_outcomes"] == 2
 
 
+def test_test_split_reproduction_only_reads_scores_and_compares_test_samples(reference, tmp_path):
+    for path in (reference.root / "data").glob("*.parquet"):
+        if not path.name.startswith("test-"):
+            path.unlink()
+    test_reference = ClassificationReference(reference.root, reference.model, split="test")
+    output = tmp_path / "fresh-test"
+
+    class CheckComparison(FakeScorer):
+        calls = []
+
+        def score_batch(self, rows):
+            assert (output / "comparison/accuracy_comparison.csv").is_file()
+            return super().score_batch(rows)
+
+    FakeGenerator.calls = []
+    rows = reproduce(
+        test_reference, output, generator_factory=FakeGenerator, scorer_factory=CheckComparison
+    )
+
+    ids = [row["sample_id"] for row in test_reference.rows]
+    assert FakeGenerator.calls == [ids] and CheckComparison.calls == [ids]
+    assert {row["source_split"] for row in rows} == {"test"}
+    assert {path.name for path in (output / "dataset").iterdir()} == {"test.parquet"}
+    manifest = json.loads((output / "manifest.json").read_text())
+    assert manifest["split"] == "test" and manifest["batch_start_offset"] == 3
+    assert manifest["sample_ids_hash"] == digest("\n".join(ids))
+    comparison = pd.read_csv(output / "comparison/accuracy_comparison.csv")
+    test_totals = comparison[comparison.split.eq("test") & comparison.emotion.eq("all")]
+    assert set(comparison.split) == {"all", "test"}
+    assert set(test_totals.metric) == {"strict", "relaxed"}
+    assert test_totals.n_completed.eq(len(ids)).all() and test_totals.same_accuracy.all()
+
+
 def test_full_resume_preserves_original_companions_across_split_boundaries(reference, tmp_path):
     manifest = dict(reference.manifest, preserve_batch_context=True)
     ledger = Ledger(tmp_path, manifest)
@@ -384,3 +417,5 @@ def test_downloads_only_pinned_reference_inputs(monkeypatch, tmp_path):
         assert args == (f"kokolamba/exp2-goemotions-single-label-{model}",)
         assert kwargs["revision"] == BASELINES[model]
         assert kwargs["allow_patterns"] == ["manifest.json", "data/*.parquet"]
+    download_reference(tmp_path, "gemma2", "private-token", split="test")
+    assert calls[-1][1]["allow_patterns"] == ["manifest.json", "data/test-*.parquet"]

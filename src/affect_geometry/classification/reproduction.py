@@ -1,4 +1,4 @@
-"""Reproduce the full EXP2 generation run, then add independently checkpointed membership."""
+"""Reproduce EXP2 generation, then add independently checkpointed membership."""
 
 import importlib.metadata
 import json
@@ -6,7 +6,6 @@ from pathlib import Path
 
 from affect_geometry.logging import get_logger
 
-from .data import EXPECTED
 from .inference import Generator
 from .membership import MembershipScorer, add_membership
 from .pipeline import classify
@@ -59,7 +58,7 @@ def compare_reference(reference, rows, root):
     destination.mkdir(parents=True, exist_ok=True)
     frame.to_csv(destination / "sample_comparison.csv", index=False)
     summaries = []
-    for split in ("all", *EXPECTED):
+    for split in ("all", *reference.splits):
         for emotion in ("all", *EMOTIONS):
             group = frame
             if split != "all":
@@ -150,6 +149,12 @@ def reproduce(
         score_batch_size=score_batch_size,
         allow_version_drift=allow_version_drift,
     )
+    if reference.split:
+        manifest.update(
+            split=reference.split,
+            sample_ids_hash=reference.sample_ids_hash,
+            batch_start_offset=reference.batch_start_offset,
+        )
     previous = root / "manifest.json"
     if previous.exists() and json.loads(previous.read_text()) != manifest:
         raise ValueError("Reproduction settings changed; choose a new run directory")
@@ -172,6 +177,11 @@ def reproduce(
         raise ValueError("Canonical membership paths changed")
     atomic_json(paths, metadata)
     generated = classify(reference.rows, generator, root, manifest)
+    if reference.split:
+        compare_reference(reference, generated, root)
+        get_logger().info(
+            "classification.comparison.ready model=%s split=%s", reference.model, reference.split
+        )
     try:
         rows = add_membership(generated, scorer, root, manifest)
     finally:
@@ -180,11 +190,11 @@ def reproduce(
 
         rows = [
             row
-            for split in EXPECTED
+            for split in reference.splits
             for row in pq.read_table(root / "dataset" / f"{split}.parquet").to_pylist()
         ]
         compare_reference(reference, rows, root)
-        report(root, rows, baseline["model_id"], root.name)
+        report(root, rows, baseline["model_id"], root.name, split=reference.split)
     if any(r["status"] != "completed" or r["membership_status"] != "completed" for r in rows):
         raise RuntimeError("Partial generation or membership run; resume with the same command")
     get_logger().info(

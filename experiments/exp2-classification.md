@@ -189,9 +189,18 @@ Scoring failures remain missing and have explicit coverage rather than counting 
 # Run or resume one model.
 python script/run_classification_membership.py --model olmo2
 
+# Reproduce only the 4,590 test comments for each model.
+python script/run_classification_membership.py --split test
+
 # Validate existing reference snapshots without network access or model loading.
 python script/run_classification_membership.py --plan --offline
 ```
+
+The test-only run reads the pinned manifest and test Parquets, then writes to
+`outputs/exp2_classification_membership/<model>/membership-top1-test-v1/`. It keeps the archived
+generation batch boundaries. The first batch contains its eight test comments, with the archived
+validation companions omitted. The matched strict and relaxed accuracy comparison is available
+after generation, while membership top-1 scoring continues.
 
 Use `HF_TOKEN` through the project's `.env` or environment. The launcher requires the package
 versions saved in each archived manifest (printed by `--plan`); `--allow-version-drift` explicitly

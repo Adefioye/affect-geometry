@@ -1,4 +1,4 @@
-"""Run the three full EXP2 reproductions with membership top-1; save locally."""
+"""Run EXP2 reproductions with membership top-1 and save locally."""
 
 from affect_geometry.classification.membership_cli import main
 

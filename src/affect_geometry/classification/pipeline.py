@@ -20,6 +20,9 @@ def classify(rows, generator, root, manifest, retries=2):
         batch_size = manifest.get("batch_size", 1)
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
+        batch_start_offset = manifest.get("batch_start_offset", 0)
+        if type(batch_start_offset) is not int or not 0 <= batch_start_offset < batch_size:
+            raise ValueError("batch_start_offset must be within the batch size")
 
         split = manifest.get("split")
         # A scoped repeat keeps the original batch context when resuming inside a batch.
@@ -27,8 +30,9 @@ def classify(rows, generator, root, manifest, retries=2):
         pending_ids = {row["sample_id"] for row in pending}
 
         def predictions():
-            for start in range(0, len(batch_rows), batch_size):
-                batch = batch_rows[start : start + batch_size]
+            # A scoped run can start partway through an archived batch.
+            for start in range(-batch_start_offset, len(batch_rows), batch_size):
+                batch = batch_rows[max(0, start) : start + batch_size]
                 if not any(row["sample_id"] in pending_ids for row in batch):
                     continue
                 cached = None

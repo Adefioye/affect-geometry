@@ -1,4 +1,4 @@
-"""Re-run full EXP2 with membership top-1 and compare generation against pinned Hub results."""
+"""Re-run EXP2 with membership top-1 and compare generation against pinned Hub results."""
 
 import argparse
 import json
@@ -16,6 +16,7 @@ from .reproduction import reproduce
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=BASELINES, action="append", help="Default: all three")
+    parser.add_argument("--split", choices=EXPECTED, help="Reproduce a single split. Default: all")
     parser.add_argument("--plan", action="store_true", help="Verify inputs and print run settings")
     parser.add_argument("--offline", action="store_true", help="Use existing reference snapshots")
     parser.add_argument(
@@ -24,7 +25,7 @@ def main(argv=None):
     parser.add_argument(
         "--output-root", type=Path, default=PROJECT_ROOT / "outputs/exp2_classification_membership"
     )
-    parser.add_argument("--run-id", default="membership-top1-v1")
+    parser.add_argument("--run-id", help="Default: membership-top1[-SPLIT]-v1")
     parser.add_argument("--score-batch-size", type=int, default=32)
     parser.add_argument("--device", help="Default: original archived device setting")
     parser.add_argument(
@@ -33,6 +34,8 @@ def main(argv=None):
         help="Explicitly permit different installed package versions",
     )
     args = parser.parse_args(argv)
+    split_suffix = f"-{args.split}" if args.split else ""
+    args.run_id = args.run_id or f"membership-top1{split_suffix}-v1"
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", args.run_id) or args.score_batch_size < 1:
         parser.error("Use a lowercase filesystem-safe run ID and positive score batch size")
     token = load_hf_token()
@@ -43,9 +46,9 @@ def main(argv=None):
             root = (
                 reference_directory(args.reference_cache, model)
                 if args.offline
-                else download_reference(args.reference_cache, model, token)
+                else download_reference(args.reference_cache, model, token, split=args.split)
             )
-            source = ClassificationReference(root, model)
+            source = ClassificationReference(root, model, split=args.split)
             destination = args.output_root / model / args.run_id
             print(
                 json.dumps(
@@ -53,8 +56,9 @@ def main(argv=None):
                         model=model,
                         reference=source.provenance,
                         samples=len(source.rows),
-                        splits=EXPECTED,
+                        splits=source.splits,
                         generation_batch_size=source.manifest["batch_size"],
+                        generation_batch_start_offset=source.batch_start_offset,
                         score_batch_size=args.score_batch_size,
                         labels_per_prompt=28,
                         expected_versions=source.manifest["versions"],
