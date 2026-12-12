@@ -12,9 +12,14 @@ miniconda.sh
 
 # Results and analysis folder
 results/
+olmo-2/
 
 # Project documentation
 docs/
 
 # Environment files
 .env
+
+# Local run logs
+/logs/
+*.log
